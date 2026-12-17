@@ -30,6 +30,12 @@ def get_usage(start: str, end: str, group_by: str = "application", metric: str =
 
 
 @server.tool(annotations=RO)
+def daily_spend(start: str, end: str, group_by: str = "team") -> dict:
+    """AI spend per day between start and end, split by team, application or resource_id (for trends)."""
+    return tools.daily_spend(start, end, group_by)
+
+
+@server.tool(annotations=RO)
 def unit_cost(application: str, metric: str, start: str, end: str) -> dict:
     """Unit economics for one application vs the prior period of equal length.
     metric: cost_per_request, cost_per_1k_tokens or tokens_per_request."""

@@ -112,6 +112,22 @@ def unit_cost(application: str, metric: str, start: str, end: str, db: Path | No
     return _envelope(con, start, end, out)
 
 
+def daily_spend(start: str, end: str, group_by: str = "team", db: Path | None = None) -> dict:
+    """Effective cost per day, split by team, application or resource_id (for trend charts)."""
+    if group_by not in {"team", "application", "resource_id"}:
+        return _error("group_by must be team, application or resource_id")
+    con = _con(db)
+    # Identifiers below come only from the allow-lists checked above; values are bound parameters.
+    sql = f"SELECT charge_date, {group_by}, SUM(effective_cost) FROM fact_ai_cost WHERE charge_date BETWEEN ? AND ?"  # noqa: S608  # nosec B608
+    rows = con.execute(sql + " GROUP BY 1, 2 ORDER BY 1, 2", [start, end]).fetchall()
+    data = {
+        "currency": "AUD",
+        "group_by": group_by,
+        "rows": [{"date": str(d), "dimension": g, "cost": round(c, 2)} for d, g, c in rows],
+    }
+    return _envelope(con, start, end, data)
+
+
 def detect_anomalies(
     start: str,
     end: str,
@@ -332,4 +348,4 @@ def forecast(
     )
 
 
-TOOLS = [get_spend, get_usage, unit_cost, detect_anomalies, capacity_check, scan_optimizations, forecast]
+TOOLS = [get_spend, get_usage, daily_spend, unit_cost, detect_anomalies, capacity_check, scan_optimizations, forecast]
