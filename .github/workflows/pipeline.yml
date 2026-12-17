@@ -1,0 +1,313 @@
+# DevSecOps pipeline: checks on every PR and push; build, sign and deploy only from main.
+name: pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}  # every job asks for exactly what it needs
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ---------- Code quality ----------
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+      - run: ruff check --output-format=github .
+      - run: ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+      # Offline acceptance + security tests. Live model tests are skipped here (no key on PRs).
+      - run: pytest -q -m "not live" --cov=finops --cov-report=xml --cov-fail-under=70 --junitxml=junit.xml
+      - if: always() && matrix.python == '3.12'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: |
+            junit.xml
+            coverage.xml
+
+  # ---------- Security checks ----------
+  sast:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+      # Fails on medium or high findings. Justified exceptions carry an inline "# nosec <id>".
+      - run: bandit -c pyproject.toml -r finops -ll
+
+  dependencies:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write # lets dependency-review post its summary on the PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements-dev.txt
+      # Known-vulnerability scan of every pinned runtime and dev dependency.
+      - run: pip-audit --strict --disable-pip -r requirements.txt -r requirements-dev.txt
+      # Blocks PRs that add dependencies with known moderate-or-worse vulnerabilities.
+      - if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: on-failure
+
+  secrets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the full history, not just the last commit
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }} # only needed for organisation-owned repos
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  workflow-security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: actionlint # workflow syntax and shell checks
+      - run: zizmor --offline --min-severity medium .github/workflows # injection, excessive permissions, unpinned actions
+
+  container:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: hadolint Dockerfile
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: finops-agent:scan
+      # Fails on high or critical vulnerabilities that already have a fix.
+      - uses: anchore/scan-action@82049099348cd4edcc94d22cafd8f1e9f8493321 # v7.4.3
+        with:
+          image: finops-agent:scan
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+      - uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        with:
+          image: finops-agent:scan
+          format: spdx-json
+          artifact-name: sbom.spdx.json
+          upload-release-assets: false
+
+  # ---------- Release: main branch only ----------
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [lint, test, sast, dependencies, secrets, workflow-security, container]
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # keyless signing and provenance
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Lower-case image name (registries require it)
+        run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=main
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: true
+          provenance: mode=max
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign image (keyless, by digest)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: publish
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write # OIDC login to Azure: no stored cloud credentials
+    steps:
+      - name: Lower-case image name (registries require it)
+        run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify signature before deploying
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/pipeline.yml@refs/heads/main"
+      - uses: azure/login@053f7285eb20bf5469ef084617b0b24d3cec53fc # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy jobs (pinned by digest)
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          RG: ${{ vars.RESOURCE_GROUP }}
+          JOBS: ${{ vars.CONTAINER_APP_JOBS }} # space-separated, e.g. "finops-pipeline-stg finops-digest-stg"
+        run: |
+          for job in $JOBS; do
+            az containerapp job update --name "$job" --resource-group "$RG" --image "${IMAGE}@${DIGEST}" --output none
+          done
+      - name: Smoke test - run the pipeline job once and require success
+        env:
+          RG: ${{ vars.RESOURCE_GROUP }}
+          JOB: ${{ vars.PIPELINE_JOB }}
+        run: |
+          exec_name=$(az containerapp job start --name "$JOB" --resource-group "$RG" --query name -o tsv)
+          for _ in $(seq 1 60); do
+            status=$(az containerapp job execution show --name "$JOB" --resource-group "$RG" \
+              --job-execution-name "$exec_name" --query properties.status -o tsv)
+            echo "execution $exec_name: $status"
+            [ "$status" = "Succeeded" ] && exit 0
+            [ "$status" = "Failed" ] && exit 1
+            sleep 10
+          done
+          echo "timed out" && exit 1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --require-hashes -r requirements.txt -r requirements-dev.txt
+      - name: Live acceptance tests (key read from Key Vault, never stored in GitHub)
+        env:
+          VAULT: ${{ vars.KEY_VAULT_NAME }}
+        run: |
+          key=$(az keyvault secret show --vault-name "$VAULT" --name anthropic-api-key --query value -o tsv)
+          echo "::add-mask::$key"
+          ANTHROPIC_API_KEY="$key" pytest -q -m live -rs
+
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: [publish, deploy-staging]
+    environment: production # add required reviewers to this environment in repo settings
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Lower-case image name (registries require it)
+        run: echo "IMAGE=${IMAGE,,}" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Verify signature before deploying
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          REPO: ${{ github.repository }}
+        run: |
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/pipeline.yml@refs/heads/main"
+      - uses: azure/login@053f7285eb20bf5469ef084617b0b24d3cec53fc # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy jobs (same digest that passed staging)
+        env:
+          DIGEST: ${{ needs.publish.outputs.digest }}
+          RG: ${{ vars.RESOURCE_GROUP }}
+          JOBS: ${{ vars.CONTAINER_APP_JOBS }}
+        run: |
+          for job in $JOBS; do
+            az containerapp job update --name "$job" --resource-group "$RG" --image "${IMAGE}@${DIGEST}" --output none
+          done

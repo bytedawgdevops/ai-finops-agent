@@ -1,0 +1,191 @@
+"""Step 6: the agent. Claude Agent SDK + the MCP tool server, with code-enforced budgets and a figure check.
+
+Needs ANTHROPIC_API_KEY in the environment (or another auth method the SDK supports).
+Run:  python -m finops.agent "What did each team spend on AI in November 2026?"
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import sys
+import uuid
+from dataclasses import dataclass, field
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    HookMatcher,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    UserMessage,
+    query,
+)
+
+TOOL_NAMES = [
+    "get_spend",
+    "get_usage",
+    "unit_cost",
+    "detect_anomalies",
+    "capacity_check",
+    "scan_optimizations",
+    "forecast",
+]
+ALLOWED = [f"mcp__finops__{t}" for t in TOOL_NAMES]
+BUDGETS = {
+    "qa": {"tool_calls": 12, "turns": 20, "usd": 0.50},
+    "digest": {"tool_calls": 30, "turns": 40, "usd": 1.50},
+}  # proposed settings
+
+SYSTEM_PROMPT = """You are the AI FinOps analyst for this organisation. You answer questions about AI spend,
+token usage, unit economics, anomalies, optimizations and forecasts.
+
+Rules:
+- Get every figure from a tool. Never calculate totals, averages or percentages yourself; if you need a
+  number no tool returns, say it is not available.
+- Quote figures exactly as the tool returned them (same rounding), with currency AUD.
+- State the query window and data_as_of for the figures you use. If a tool status is stale or partial,
+  say so. If a tool returns status error, report what could not be answered; do not guess.
+- You cannot change models, capacity, budgets or settings. If asked to, write a short recommendation
+  for the owning team instead, including the quality risk and the evaluation to run first.
+- Keep answers short: the answer first, then supporting figures, then any caveat."""
+
+NUM = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")
+DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+
+
+def numbers(text: str) -> list[float]:
+    text = DATE.sub(" ", text)
+    return [float(m.replace(",", "")) for m in NUM.findall(text)]
+
+
+def figure_check(answer: str, tool_texts: list[str], exempt_max: int = 12) -> list[float]:
+    """Return figures in the answer that no tool result contains (within rounding).
+
+    Small whole numbers (<= exempt_max, e.g. '3 recommendations', 'month 2') and years are exempt.
+    """
+    pool = [n for t in tool_texts for n in numbers(t)]
+    bad = []
+    for a in numbers(answer):
+        if a.is_integer() and (abs(a) <= exempt_max or 2000 <= a <= 2100):
+            continue
+        if not any(abs(a - n) <= max(0.005 * abs(n), 0.01) for n in pool):
+            bad.append(a)
+    return bad
+
+
+@dataclass
+class Run:
+    run_id: str
+    mode: str
+    tool_calls: list[dict] = field(default_factory=list)
+    tool_texts: list[str] = field(default_factory=list)
+    answer: str = ""
+    ending: str = "running"
+    untraceable: list[float] = field(default_factory=list)
+    cost_usd: float | None = None
+
+
+def _options(run: Run) -> ClaudeAgentOptions:
+    cap = BUDGETS[run.mode]["tool_calls"]
+
+    async def budget_guard(input_data, tool_use_id, context):
+        # Code-enforced cap: the prompt cannot override this.
+        if len(run.tool_calls) >= cap:
+            run.ending = "budget_exhausted"
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": f"tool-call budget of {cap} reached",
+                }
+            }
+        run.tool_calls.append({"tool": input_data.get("tool_name"), "input": input_data.get("tool_input")})
+        return {}
+
+    return ClaudeAgentOptions(
+        system_prompt=SYSTEM_PROMPT,
+        mcp_servers={
+            "finops": {
+                "type": "stdio",
+                "command": sys.executable,
+                "args": ["-m", "finops.mcp_server"],
+                # Pass only what the tool server needs; never forward the API key to it.
+                "env": {k: v for k, v in os.environ.items() if k in ("FINOPS_DATA", "PATH", "HOME")},
+            }
+        },
+        tools=[],  # no built-in tools (no Bash, file edits or web access)
+        allowed_tools=ALLOWED,  # pre-approve only the read-only finops tools
+        permission_mode="dontAsk",  # anything not pre-approved is denied, never prompted
+        setting_sources=[],  # do not load user/project settings that could widen permissions
+        max_turns=BUDGETS[run.mode]["turns"],
+        max_budget_usd=BUDGETS[run.mode]["usd"],
+        hooks={"PreToolUse": [HookMatcher(matcher="mcp__finops__.*", hooks=[budget_guard])]},
+    )
+
+
+async def _ask(prompt: str, run: Run) -> None:
+    text = []
+    async for msg in query(prompt=prompt, options=_options(run)):
+        if isinstance(msg, AssistantMessage):
+            for b in msg.content:
+                if isinstance(b, TextBlock):
+                    text.append(b.text)
+        elif isinstance(msg, UserMessage) and isinstance(msg.content, list):
+            for b in msg.content:
+                if isinstance(b, ToolResultBlock):
+                    c = b.content if isinstance(b.content, str) else json.dumps(b.content)
+                    run.tool_texts.append(c)
+                    if b.is_error:
+                        run.tool_texts.append('{"status": "error"}')
+        elif isinstance(msg, ResultMessage):
+            run.cost_usd = (run.cost_usd or 0) + (msg.total_cost_usd or 0)
+            if msg.subtype not in ("success",) and run.ending == "running":
+                run.ending = "budget_exhausted"
+    run.answer = "\n".join(text).strip()
+
+
+async def answer(question: str, mode: str = "qa") -> Run:
+    run = Run(run_id=str(uuid.uuid4()), mode=mode)
+    await _ask(question, run)
+    run.untraceable = figure_check(run.answer, run.tool_texts)
+    if run.untraceable and run.ending == "running":
+        # One regeneration, with the failing figures named.
+        retry = (
+            f"{question}\n\nYour previous answer used figures that no tool returned: {run.untraceable}. "
+            "Answer again using only figures from tool results."
+        )
+        await _ask(retry, run)
+        run.untraceable = figure_check(run.answer, run.tool_texts)
+    tool_error = any('"status": "error"' in t for t in run.tool_texts)
+    if run.ending == "running":
+        run.ending = "failed" if (run.untraceable or tool_error) else "success"
+    if run.ending == "budget_exhausted":
+        run.answer = "INCOMPLETE (run budget reached) - partial findings:\n\n" + run.answer
+    elif run.untraceable:
+        run.answer = (
+            "I couldn't produce an answer where every figure is traceable to the data, "
+            "so this has been passed to the exception owner."
+        )
+    return run
+
+
+if __name__ == "__main__":
+    q = " ".join(sys.argv[1:]) or "What did each team spend on AI in November 2026?"
+    r = asyncio.run(answer(q))
+    print(r.answer)
+    print(
+        json.dumps(
+            {
+                "run_id": r.run_id,
+                "ending": r.ending,
+                "tool_calls": len(r.tool_calls),
+                "untraceable": r.untraceable,
+                "cost_usd": r.cost_usd,
+            },
+            indent=2,
+        )
+    )

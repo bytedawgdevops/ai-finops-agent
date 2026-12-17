@@ -1,0 +1,4 @@
+duckdb>=1.1
+pandas>=2.2
+mcp>=2.0,<3
+claude-agent-sdk>=0.2
