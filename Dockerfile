@@ -11,9 +11,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Apply Debian security fixes released since the base image was built (the image scan fails on
+# fixable high/critical vulnerabilities, e.g. in OpenSSL).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 # Hash-pinned dependencies only: a tampered or unexpected package fails the build.
 COPY requirements.txt .
-RUN pip install --require-hashes --no-deps -r requirements.txt
+RUN pip install --require-hashes --no-deps -r requirements.txt \
+    && pip uninstall -y pip  # not needed at runtime; removes its own CVEs from the image
 
 COPY finops/ ./finops/
 
