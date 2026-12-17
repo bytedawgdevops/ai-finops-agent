@@ -16,9 +16,9 @@ Follow the "AI FinOps Agent build guide" doc. Quick start:
 
 Edit `requirements.in` / `requirements-dev.in`, then regenerate the hash-pinned locks:
 
-    uv pip compile requirements.in --generate-hashes --python-version 3.12 \
+    uv pip compile requirements.in --generate-hashes --python-version 3.11 \
         --python-platform x86_64-unknown-linux-gnu -o requirements.txt
-    uv pip compile requirements-dev.in --generate-hashes --python-version 3.12 \
+    uv pip compile requirements-dev.in --generate-hashes --python-version 3.11 \
         --python-platform x86_64-unknown-linux-gnu -o requirements-dev.txt
 
 ## CI/CD (.github/workflows)
