@@ -8,6 +8,11 @@ updates:
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly }
+    ignore:
+      # Stay on the Python minor version the locks and CI matrix support (3.11-3.13).
+      # Patch and digest updates still come through. Move minors deliberately, with the lock.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: pip
     directory: /
     schedule: { interval: weekly }

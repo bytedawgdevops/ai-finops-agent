@@ -19,7 +19,8 @@ RUN apt-get update \
 
 # Hash-pinned dependencies only: a tampered or unexpected package fails the build.
 COPY requirements.txt .
-RUN pip install --require-hashes --no-deps -r requirements.txt \
+# Wheels only: never compile from source in the image (a missing wheel fails fast and clearly).
+RUN pip install --require-hashes --no-deps --only-binary=:all: -r requirements.txt \
     && pip uninstall -y pip  # not needed at runtime; removes its own CVEs from the image
 
 COPY finops/ ./finops/
