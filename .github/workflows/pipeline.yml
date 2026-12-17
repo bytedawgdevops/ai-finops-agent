@@ -215,12 +215,13 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
       - name: Note when deployment is not configured
-        if: vars.AZURE_CLIENT_ID == ''
-        run: echo "::notice::Image published and signed. Deploy skipped - set the Azure variables in the staging and production environments (guide step 11f)."
+        if: vars.DEPLOY_ENABLED != 'true'
+        run: echo "::notice::Image published and signed. Deploy skipped - finish guide step 11f, then set repository variable DEPLOY_ENABLED=true."
 
   deploy-staging:
-    # Deploys only once Azure is configured (guide step 11f); until then the release stops after publish.
-    if: vars.AZURE_CLIENT_ID != ''
+    # Deploys only once Azure is configured (guide step 11f) and the repository-level variable
+    # DEPLOY_ENABLED is "true". Job-level conditions can't read environment-scoped variables.
+    if: vars.DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     needs: publish
     environment: staging
