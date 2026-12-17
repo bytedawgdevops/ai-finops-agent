@@ -28,6 +28,7 @@ from claude_agent_sdk import (
 TOOL_NAMES = [
     "get_spend",
     "get_usage",
+    "daily_spend",
     "unit_cost",
     "detect_anomalies",
     "capacity_check",
