@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Runtime image for the FinOps jobs (pipeline, anomaly alert, digest) and the agent CLI.
 # Dependabot keeps the base image current; pin it by digest once you have one (FROM python:3.12-slim@sha256:...).
-FROM python:3.12-slim AS base
+FROM python:3.15-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
