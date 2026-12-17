@@ -39,3 +39,51 @@ def test_nice_ticks():
     assert dashboard.nice_step(230) == 100  # 230 / 4 = 57.5 -> step 100
     assert dashboard.nice_step(80) == 20
     assert dashboard.nice_step(0) == 1.0
+
+
+# ---- regression tests for bugs found in review ----
+def _rows(values: dict[str, float]) -> list[dict]:
+    return [{"date": f"2026-11-0{k}", "dimension": n, "cost": v} for n, v in values.items() for k in (1, 2)]
+
+
+def test_all_zero_spend_renders():
+    assert "<svg" in dashboard.line_chart(_rows({"a": 0.0}))
+
+
+def test_negative_credit_stays_inside_plot():
+    import re
+
+    svg = dashboard.line_chart([*_rows({"a": 10.0})[:1], {"date": "2026-11-02", "dimension": "a", "cost": -5.0}])
+    ys = [float(y) for y in re.findall(r"L[\d.]+,([\d.]+)", svg)]
+    assert all(16 <= y <= 248 for y in ys)  # plot top 16, bottom 248
+
+
+def test_end_labels_stay_inside_chart():
+    import re
+
+    svg = dashboard.line_chart(_rows({"big": 100.0, "a": 0.5, "b": 0.5, "c": 0.5, "d": 0.5}))
+    ys = [float(y) for y in re.findall(r"y='([\d.]+)' class='label'", svg)]
+    assert max(ys) <= 280 and min(ys) >= 0
+
+
+def test_more_than_eight_series_fold_into_other_without_reusing_colours():
+    svg = dashboard.line_chart(_rows({f"team{i:02d}": float(i + 1) for i in range(10)}))
+    assert "Other" in svg and "team00" not in svg  # two smallest folded
+    used = __import__("re").findall(r"class='line (s\d)'", svg)
+    assert len(used) == len(set(used)) == 7  # 7 named series, each its own colour; "Other" is neutral grey
+
+
+def test_unchanged_wording_and_missing_day_flagged():
+    r = dashboard.collect(date(2026, 11, 30))
+    r["last_week_total"] = r["yesterday_total"]
+    assert "unchanged" in dashboard.headline(r)[0]
+    before = dashboard.collect(date(2026, 9, 15))
+    assert before["status"] == "no data" and "No billing rows" in before["note"]
+
+
+def test_missing_store_gives_clear_error(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(t, "DB", tmp_path / "missing.duckdb")
+    with pytest.raises(SystemExit, match="No curated store"):
+        dashboard.build(date(2026, 11, 30), tmp_path / "r.html")

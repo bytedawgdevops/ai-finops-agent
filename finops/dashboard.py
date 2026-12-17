@@ -23,7 +23,17 @@ DATA = Path(os.getenv("FINOPS_DATA", Path(__file__).resolve().parent.parent / "d
 OUT_DIR = DATA / "reports"
 UNALLOCATED = "Unallocated"
 # Validated categorical slots (light / dark), assigned in fixed order by entity name.
-SERIES = [("#257de0", "#338ced"), ("#f47230", "#e76624"), ("#00b894", "#00a888"), ("#f2a600", "#d28e05")]
+SERIES = [
+    ("#257de0", "#338ced"),
+    ("#f47230", "#e76624"),
+    ("#00b894", "#00a888"),
+    ("#f2a600", "#d28e05"),
+    ("#ee7fac", "#e24d8b"),
+    ("#008a17", "#0aac23"),
+    ("#6a4ce2", "#9887ef"),
+    ("#ec4647", "#eb6263"),
+]
+OTHER = "Other"  # series beyond the 8 validated hues are folded here, never given a cycled colour
 NEUTRAL = ("#8a8a8a", "#7a7a7a")  # Unallocated is a neutral gray, not a categorical hue
 
 
@@ -65,9 +75,9 @@ def collect(as_of: date) -> dict:
     unalloc = next((r for r in mtd["data"]["rows"] if r["dimension"] == UNALLOCATED), None)
     return {
         "as_of": d,
-        "status": yesterday["status"],
+        "status": yesterday["status"] if yesterday["data"]["rows"] or yesterday["status"] != "ok" else "no data",
         "data_as_of": yesterday["data_as_of"],
-        "note": yesterday.get("note"),
+        "note": yesterday.get("note") or (None if yesterday["data"]["rows"] else "No billing rows exist for this day."),
         "yesterday_total": yesterday["data"]["total"],
         "last_week_total": same_day_last_week["data"]["total"],
         "mtd_total": mtd["data"]["total"],
@@ -91,11 +101,8 @@ def headline(r: dict) -> list[str]:
     out = []
     ch = pct_change(r["yesterday_total"], r["last_week_total"])
     if ch is not None:
-        direction = "up" if ch > 0 else "down"
-        out.append(
-            f"Spend on {r['as_of']} was {money(r['yesterday_total'])}, {direction} {abs(ch)}% "
-            f"on the same weekday last week."
-        )
+        trend = "unchanged" if ch == 0 else f"{'up' if ch > 0 else 'down'} {abs(ch)}%"
+        out.append(f"Spend on {r['as_of']} was {money(r['yesterday_total'])}, {trend} on the same weekday last week.")
     recent = [
         a for a in r["anomalies"] if a["date"] >= (date.fromisoformat(r["as_of"]) - timedelta(days=6)).isoformat()
     ]
@@ -129,10 +136,30 @@ def nice_step(v: float, ticks: int = 4) -> float:
 
 def colors_for(names: list[str]) -> dict[str, int | None]:
     """Fixed slot per entity (sorted names), so filters never repaint a series. None = neutral."""
-    named = sorted(n for n in names if n != UNALLOCATED)
-    slots = {n: i % len(SERIES) for i, n in enumerate(named)}
-    slots[UNALLOCATED] = None
+    named = sorted(n for n in names if n not in (UNALLOCATED, OTHER))
+    if len(named) > len(SERIES):
+        raise ValueError("fold series into 'Other' before assigning colours")
+    slots: dict[str, int | None] = {n: i for i, n in enumerate(named)}
+    slots[UNALLOCATED] = slots[OTHER] = None
     return slots
+
+
+def fold_series(series: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+    """Keep the largest named series that fit the palette; sum the rest into 'Other'."""
+    named = [n for n in series if n != UNALLOCATED]
+    if len(named) <= len(SERIES):
+        return series
+    keep = sorted(named, key=lambda n: -sum(series[n].values()))[: len(SERIES) - 1]
+    out = {n: series[n] for n in keep}
+    other: dict[str, float] = {}
+    for n in named:
+        if n not in keep:
+            for d, v in series[n].items():
+                other[d] = other.get(d, 0.0) + v
+    out[OTHER] = other
+    if UNALLOCATED in series:
+        out[UNALLOCATED] = series[UNALLOCATED]
+    return out
 
 
 def line_chart(rows: list[dict]) -> str:
@@ -142,22 +169,26 @@ def line_chart(rows: list[dict]) -> str:
         series.setdefault(r["dimension"], {})[r["date"]] = r["cost"]
     if not dates:
         return "<p class='muted'>No spend in this window.</p>"
+    series = fold_series(series)
     slots = colors_for(list(series))
     W, H, L, R, T, B = 720, 280, 56, 140, 16, 32
     pw, ph = W - L - R, H - T - B
-    step = nice_step(max(max(s.values()) for s in series.values()))
-    ymax = step * math.ceil(max(max(s.values()) for s in series.values()) / step)
-    nticks = round(ymax / step)
+    hi = max(0.0, max(max(s.values()) for s in series.values()))
+    lo = min(0.0, min(min(s.values()) for s in series.values()))  # credits/refunds can be negative
+    step = nice_step(hi - lo)
+    ymax = step * max(math.ceil(hi / step), 1)  # at least one step, so an all-zero chart still draws
+    ymin = step * math.floor(lo / step)
+    nticks = round((ymax - ymin) / step)
 
     def x(i: int) -> float:
         return L + (pw * i / max(len(dates) - 1, 1))
 
     def y(v: float) -> float:
-        return T + ph - ph * v / ymax
+        return T + ph - ph * (v - ymin) / (ymax - ymin)
 
     parts = [f"<svg viewBox='0 0 {W} {H}' role='img' aria-label='Daily AI spend by team, last 30 days' class='chart'>"]
     for k in range(nticks + 1):  # recessive grid + y ticks at round values
-        v = step * k
+        v = ymin + step * k
         parts.append(f"<line x1='{L}' x2='{L + pw}' y1='{y(v):.1f}' y2='{y(v):.1f}' class='grid'/>")
         parts.append(f"<text x='{L - 8}' y='{y(v) + 4:.1f}' class='tick' text-anchor='end'>{v:,.0f}</text>")
     for i, d in enumerate(dates):  # weekly x ticks
@@ -178,6 +209,11 @@ def line_chart(rows: list[dict]) -> str:
     ends.sort()
     for i in range(1, len(ends)):  # keep end labels at least 14px apart
         ends[i][0] = max(ends[i][0], ends[i - 1][0] + 14)
+    overflow = ends[-1][0] - (H - B + 4) if ends else 0
+    if overflow > 0:  # pushed past the plot bottom: slide the stack up, then re-space downwards
+        ends[-1][0] -= overflow
+        for i in range(len(ends) - 2, -1, -1):
+            ends[i][0] = min(ends[i][0], ends[i + 1][0] - 14)
     for ly, name, cls in ends:
         parts.append(f"<circle cx='{L + pw + 8}' cy='{ly - 4:.1f}' r='4' class='dot {cls}'/>")
         parts.append(f"<text x='{L + pw + 16}' y='{ly:.1f}' class='label'>{esc(name)}</text>")
@@ -285,10 +321,13 @@ def render(r: dict) -> str:
 <style>
 .viz-root {{ color-scheme: light; --surface-1:#ffffff; --surface-2:#f6f6f6; --text-primary:#191919;
   --text-secondary:#666666; --grid:#e6e6e6; --s0:{SERIES[0][0]}; --s1:{SERIES[1][0]}; --s2:{SERIES[2][0]};
-  --s3:{SERIES[3][0]}; --sn:{NEUTRAL[0]}; --warn:#9a5b00; }}
+  --s3:{SERIES[3][0]}; --s4:{SERIES[4][0]}; --s5:{SERIES[5][0]}; --s6:{SERIES[6][0]};
+  --s7:{SERIES[7][0]}; --sn:{NEUTRAL[0]}; --warn:#9a5b00; }}
 @media (prefers-color-scheme: dark) {{ :root:where(:not([data-theme="light"])) .viz-root {{ color-scheme: dark;
   --surface-1:#191919; --surface-2:#232323; --text-primary:#efefef; --text-secondary:#9c9c9c; --grid:#333333;
-  --s0:{SERIES[0][1]}; --s1:{SERIES[1][1]}; --s2:{SERIES[2][1]}; --s3:{SERIES[3][1]}; --sn:{NEUTRAL[1]}; --warn:#f2a600; }} }}
+  --s0:{SERIES[0][1]}; --s1:{SERIES[1][1]}; --s2:{SERIES[2][1]}; --s3:{SERIES[3][1]};
+  --s4:{SERIES[4][1]}; --s5:{SERIES[5][1]}; --s6:{SERIES[6][1]}; --s7:{SERIES[7][1]};
+  --sn:{NEUTRAL[1]}; --warn:#f2a600; }} }}
 body {{ margin:0; }}
 .viz-root {{ background:var(--surface-1); color:var(--text-primary); font:14px/1.45 system-ui, sans-serif;
   padding:24px; max-width:880px; margin:auto; }}
@@ -303,7 +342,9 @@ h1 {{ font-size:22px; margin:0 0 4px; }} h2 {{ font-size:16px; margin:28px 0 8px
 .line {{ fill:none; stroke-width:2; }} .hit {{ fill:transparent; }} .hit:hover {{ fill:var(--text-secondary); fill-opacity:.25; }}
 .s0 {{ stroke:var(--s0); fill:var(--s0); }} .s1 {{ stroke:var(--s1); fill:var(--s1); }}
 .s2 {{ stroke:var(--s2); fill:var(--s2); }} .s3 {{ stroke:var(--s3); fill:var(--s3); }} .sn {{ stroke:var(--sn); fill:var(--sn); }}
-path.line.s0, path.line.s1, path.line.s2, path.line.s3, path.line.sn {{ fill:none; }}
+.s4 {{ stroke:var(--s4); fill:var(--s4); }} .s5 {{ stroke:var(--s5); fill:var(--s5); }}
+.s6 {{ stroke:var(--s6); fill:var(--s6); }} .s7 {{ stroke:var(--s7); fill:var(--s7); }}
+path.line {{ fill:none !important; }}
 .bar {{ stroke:none; }} .track {{ fill:var(--surface-2); }} .target {{ stroke:var(--text-primary); stroke-dasharray:4 3; }}
 table {{ border-collapse:collapse; width:100%; font-size:13px; }}
 th, td {{ text-align:left; padding:6px 8px; border-bottom:1px solid var(--grid); }}
@@ -341,6 +382,8 @@ generated by code from the curated store (no model figures)</p>
 
 
 def build(as_of: date | None = None, out: Path | None = None) -> Path:
+    if not t.DB.exists():
+        raise SystemExit(f"No curated store at {t.DB}. Run the pipeline first, or use --refresh.")
     if as_of is None:
         as_of = t._con().execute("SELECT billing_as_of FROM meta").fetchone()[0]
     report = collect(as_of)
