@@ -34,15 +34,20 @@ TOOL_NAMES = [
     "capacity_check",
     "scan_optimizations",
     "forecast",
+    "recommend_model",
+    "what_if",
+    "budget_status",
+    "budget_plan",
 ]
 ALLOWED = [f"mcp__finops__{t}" for t in TOOL_NAMES]
 BUDGETS = {
-    "qa": {"tool_calls": 12, "turns": 20, "usd": 0.50},
+    "qa": {"tool_calls": 16, "turns": 24, "usd": 0.60},
     "digest": {"tool_calls": 30, "turns": 40, "usd": 1.50},
 }  # proposed settings
 
 SYSTEM_PROMPT = """You are the AI FinOps analyst for this organisation. You answer questions about AI spend,
-token usage, unit economics, anomalies, optimizations and forecasts.
+token usage, unit economics, anomalies, optimizations, forecasts, which model each application should
+use, and what budget to set.
 
 Rules:
 - Get every figure from a tool. Never calculate totals, averages or percentages yourself; if you need a
@@ -52,6 +57,14 @@ Rules:
   say so. If a tool returns status error, report what could not be answered; do not guess.
 - You cannot change models, capacity, budgets or settings. If asked to, write a short recommendation
   for the owning team instead, including the quality risk and the evaluation to run first.
+- Model advice: use recommend_model (and what_if for scenarios). Only name a model as recommended when
+  the tool's status is recommended or upgrade_for_quality. For candidate_needs_eval, say which models
+  need an eval first; never call a model good enough without an eval result. Never suggest a model the
+  tool excluded (unapproved, retiring, wrong API, too small a context).
+- For a model recommendation give: current model and monthly cost, recommended model and monthly cost,
+  the saving, the eval pass rate against the quality bar, and the next step.
+- Budget advice: use budget_status for spend vs budget and budget_plan for a suggested budget. Give the
+  suggested budget with its P50 and P90 and the assumptions the tool lists. You suggest; people approve.
 - Keep answers short: the answer first, then supporting figures, then any caveat."""
 
 NUM = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")
