@@ -41,3 +41,16 @@ Four read-only tools answer "which model should this app use?" and "what budget 
 model) and `budgets.csv`. The synthetic versions are illustrative: replace them with your price sheet,
 approved-models list, your own eval results and your Cost Management budgets. A model is only
 recommended when it has passed that app's eval; cheaper untested models are listed as needing an eval.
+
+## Accuracy evaluation (guide step 15)
+
+`evals/cases.json` holds 28 questions with known answers on the synthetic store. `finops/evals.py` asks
+the real agent each one and scores answer correctness, traceability, tool choice, refusal quality and
+model-recommendation agreement, then writes `report.md` and `results.json` under `$FINOPS_DATA/evals/`.
+
+    export ANTHROPIC_API_KEY=...
+    python -m finops.evals --build-synthetic --min-score 0.9
+
+Before any model call it recomputes every expected figure from the store and stops if they don't
+match, so a score always refers to the data it was written for. For real data, copy the case file,
+keep the questions your people ask, and set each expected value by hand from a reviewed source.
