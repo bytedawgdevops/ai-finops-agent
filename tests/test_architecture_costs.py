@@ -14,13 +14,17 @@ def test_small_workload_stays_on_paygo():
     assert d["paygo_monthly"] == 144.0  # 32M x $2 + 8M x $10
     assert d["ptus"] == 15 and d["ptu_hourly_monthly"] == 10950.0  # 15 x 730 h x $1
     assert d["ptu_reserved_1y_monthly"] == pytest.approx(3285.0)
+    assert d["ptu_reserved_1m_monthly"] == 3900.0  # 15 x $260
+    assert d["cheapest_ptu_monthly"] == pytest.approx(3285.0) and d["ptu_minus_paygo_monthly"] == pytest.approx(3141.0)
     assert d["verdict"] == "pay-as-you-go is cheaper" and d["ptu_to_paygo_ratio"] == 22.8
+    assert "list prices" in d["price_basis"]
 
 
 # A large enough workload flips the verdict
 def test_large_workload_can_favour_ptu():
     d = t.ptu_vs_paygo(**{**SUPPORT, "input_tokens_month": 2e9, "output_tokens_month": 4e8})["data"]
-    assert d["paygo_monthly"] > d["ptu_reserved_1y_monthly"] and d["verdict"].startswith("PTU may be cheaper")
+    assert d["paygo_monthly"] > d["cheapest_ptu_monthly"] and d["verdict"].startswith("PTU may be cheaper")
+    assert "75%" in d["verdict"]
 
 
 # Unverified prices are named and make the result partial; old prices make it stale
@@ -28,6 +32,7 @@ def test_unverified_and_stale_prices_are_flagged():
     r = t.ptu_vs_paygo(**SUPPORT)
     assert r["status"] == "partial" and "aoai_ptu/global/hourly" in r["note"]
     assert all(p["verified"] is False for p in r["data"]["prices_used"])
+    assert {p["region"] for p in r["data"]["prices_used"]} == {"global"}
     assert t.ptu_vs_paygo(**{**SUPPORT, "today": "2027-02-01"})["status"] == "stale"
 
 
@@ -84,7 +89,7 @@ def test_semantic_cache_pays_for_itself_check():
 
 # Dedicated search is a fixed monthly cost per search unit; serverless needs measured CU-hours
 def test_rag_search_tiers_and_missing_inputs():
-    d = t.rag_cost(**RAG, search_sku="s1", search_units=2, conversations_month=10_000)["data"]
+    d = t.rag_cost(**RAG, search_sku="s1", search_replicas=2, conversations_month=10_000)["data"]
     assert {x["component"]: x["monthly_cost"] for x in d["lines"]}["AI Search (s1)"] == pytest.approx(490.56)
     assert d["cost_per_conversation"] == pytest.approx((72.0 + 490.56) / 10_000, abs=1e-4)
     d = t.rag_cost(**RAG)["data"]
@@ -96,3 +101,22 @@ def test_rag_input_validation():
     assert t.rag_cost(**RAG, semantic_cache_hit_rate=1.0)["status"] == "error"
     assert t.rag_cost(**{**RAG, "model": "nope"})["status"] == "error"
     assert t.rag_cost(**RAG, redis_nodes=-1)["status"] == "error"
+
+
+# Dedicated search is billed per replica x partition, with the SLA that replica count gives
+def test_dedicated_search_replicas_and_sla():
+    def detail(replicas):
+        lines = t.rag_cost(**RAG, search_sku="s1", search_replicas=replicas)["data"]["lines"]
+        return next(x for x in lines if x["component"] == "AI Search (s1)")
+
+    assert "no SLA" in detail(1)["detail"] and "read SLA only" in detail(2)["detail"]
+    three = detail(3)
+    assert "read-write SLA" in three["detail"] and three["monthly_cost"] == pytest.approx(3 * 245.28)
+    assert t.rag_cost(**RAG, search_sku="s1", search_partitions=0)["status"] == "error"
+
+
+# The Batch discount is the one price confirmed in Microsoft's docs
+def test_batch_price_is_verified():
+    d = t.ptu_vs_paygo(application="triage-assistant", async_share=0.5, today=T)["data"]
+    batch = next(p for p in d["prices_used"] if p["price"] == "aoai_batch/global/discount")
+    assert batch["verified"] is True and d["batch_saving_monthly"] == pytest.approx(621.74 * 0.25, abs=0.01)

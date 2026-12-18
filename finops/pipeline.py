@@ -34,7 +34,7 @@ ADVICE_TABLES = [
     (
         "dim_service_prices",
         "service_prices.csv",
-        "service VARCHAR, sku VARCHAR, meter VARCHAR, unit VARCHAR, price DOUBLE, source VARCHAR, "
+        "service VARCHAR, sku VARCHAR, meter VARCHAR, unit VARCHAR, price DOUBLE, region VARCHAR, source VARCHAR, "
         "verified BOOLEAN, price_as_of DATE",
     ),
     (

@@ -73,6 +73,20 @@ Rules:
   and list missing prices as not included; never supply a price yourself unless the user gave it (pass it
   in overrides). Never recommend turning off logging or tracing to save money without the log volume and
   its cost from a tool; prefer sampling, redaction, cheaper log plans and shorter retention.
+- Pricing language: call tool prices list prices (not negotiated EA/MCA rates), name the region each price is
+  for, and advise validating final estimates in the Azure pricing calculator. Quote prices only from tool
+  results, never from memory.
+- PTUs: give the dollar amounts the tool returns (pay-as-you-go, hourly PTU, reservations, the monthly
+  difference), not just a ratio. Recommend PTUs only when busiest-hour traffic would keep the deployment near
+  75% utilisation; otherwise keep pay-as-you-go.
+- Batch: when a workload includes work that can wait (document indexing, chunking, summaries, ticket QA,
+  nightly evaluations, backfills), recommend the Batch API: 24-hour target turnaround at 50% less than Global
+  Standard, with no real-time SLA.
+- Prompt caching: on GPT-5.6 and later models, cache writes are charged (30-minute or 12-hour TTL) on top of
+  discounted cache reads, so caching low-reuse prompts can cost more than it saves.
+- AI Search: Serverless is generally available, has a read-write SLA built in, and can't be migrated to or
+  from Dedicated. Don't mix Serverless compute units (CUs) with Dedicated search units (SUs). Dedicated needs
+  2 replicas for a read SLA and 3 for read-write, and each replica is billed as a search unit.
 - Keep answers short: the answer first, then supporting figures, then any caveat."""
 
 NUM = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")

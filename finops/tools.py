@@ -772,9 +772,9 @@ class _Prices:
 
     def __init__(self, con, today: date, overrides: dict | None):
         rows = con.execute(
-            "SELECT service, sku, meter, unit, price, source, verified, price_as_of FROM dim_service_prices"
+            "SELECT service, sku, meter, unit, price, region, source, verified, price_as_of FROM dim_service_prices"
         ).fetchall()
-        self.rows = {f"{s}/{k}/{m}": (u, p, src, v, a) for s, k, m, u, p, src, v, a in rows}
+        self.rows = {f"{s}/{k}/{m}": (u, p, r, src, v, a) for s, k, m, u, p, r, src, v, a in rows}
         self.overrides, self.today = overrides or {}, today
         self.used, self.missing, self.unverified, self.stale = [], [], [], []
 
@@ -786,9 +786,17 @@ class _Prices:
         if not row or row[1] is None:
             self.missing.append(key)
             return None
-        unit, price, source, verified, as_of = row
+        unit, price, region, source, verified, as_of = row
         self.used.append(
-            {"price": key, "value": price, "unit": unit, "source": source, "verified": verified, "as_of": str(as_of)}
+            {
+                "price": key,
+                "value": price,
+                "unit": unit,
+                "region": region or None,
+                "source": source,
+                "verified": verified,
+                "as_of": str(as_of),
+            }
         )
         if not verified:
             self.unverified.append(key)
@@ -812,6 +820,10 @@ class _Prices:
             out["status"] = "partial"
         if notes:
             out["note"] = "; ".join(notes + ([out["note"]] if out.get("note") else []))
+        out["data"]["price_basis"] = (
+            "list prices, not negotiated EA/MCA rates, for the region shown on each price; "
+            "validate final estimates in the Azure pricing calculator"
+        )
         return out
 
 
@@ -889,16 +901,22 @@ def ptu_vs_paygo(
     prices = _Prices(con, today_d, overrides)
     rate = prices.get(f"aoai_ptu/{deployment}/hourly")
     discount = prices.get("aoai_ptu/global/reservation_1y_max_discount") if deployment == "global" else None
+    month_rate = prices.get("aoai_ptu/global/reservation_1m") if deployment == "global" else None
     batch = prices.get("aoai_batch/global/discount") if async_share else None
     hourly = ptus * HOURS_PER_MONTH * rate if rate is not None else None
     reserved = hourly * (1 - discount) if hourly is not None and discount is not None else None
-    cheapest_ptu = reserved if reserved is not None else hourly
+    reserved_1m = ptus * month_rate if month_rate is not None else None
+    options = [x for x in (hourly, reserved_1m, reserved) if x is not None]
+    cheapest_ptu = min(options) if options else None
     if cheapest_ptu is None:
         verdict = "cannot compare: no PTU price"
     elif paygo < cheapest_ptu:
         verdict = "pay-as-you-go is cheaper"
     else:
-        verdict = "PTU may be cheaper: check that peak utilisation stays high with capacity_check"
+        verdict = (
+            "PTU may be cheaper, but only if busiest-hour traffic keeps the deployment near 75% utilisation; "
+            "check with capacity_check before buying"
+        )
     data = {
         "currency": _currency(con),
         "basis": basis,
@@ -908,12 +926,16 @@ def ptu_vs_paygo(
         "ptus": ptus,
         "ptu_note": ptu_note,
         "ptu_hourly_monthly": round(hourly, 2) if hourly is not None else None,
+        "ptu_reserved_1m_monthly": round(reserved_1m, 2) if reserved_1m is not None else None,
         "ptu_reserved_1y_monthly": round(reserved, 2) if reserved is not None else None,
+        "cheapest_ptu_monthly": round(cheapest_ptu, 2) if cheapest_ptu is not None else None,
+        "ptu_minus_paygo_monthly": round(cheapest_ptu - paygo, 2) if cheapest_ptu is not None else None,
         "ptu_to_paygo_ratio": round(cheapest_ptu / paygo, 1) if cheapest_ptu and paygo else None,
         "batch_saving_monthly": round(paygo * async_share * batch, 2) if batch is not None else None,
         "verdict": verdict,
         "assumptions": f"{HOURS_PER_MONTH} hours a month; PTUs billed every hour whether used or not; reserved = "
-        "hourly x (1 - maximum advertised one-year discount); ratio = cheaper PTU option / pay-as-you-go, which "
+        "hourly x (1 - maximum advertised one-year discount); 1-month reservation = PTUs x monthly rate; ratio = "
+        "cheapest PTU option / pay-as-you-go, which "
         "is also how many times today's volume pay-as-you-go would need to reach to cost the same",
     }
     return prices.finish(_envelope(con, start, end, data))
@@ -929,7 +951,8 @@ def rag_cost(
     search_sku: str = "serverless",
     search_cu_hours_month: float | None = None,
     search_storage_gb: float = 0.0,
-    search_units: int = 1,
+    search_replicas: int = 1,
+    search_partitions: int = 1,
     redis_nodes: int = 0,
     log_gb_month: float = 0.0,
     log_plan: str = "analytics",
@@ -945,8 +968,8 @@ def rag_cost(
     if not 0 <= cached_share <= 0.95 or not 0 <= semantic_cache_hit_rate < 1:
         return _error("cached_share must be 0-0.95 and semantic_cache_hit_rate 0 to below 1")
     nums = [input_tokens_month, output_tokens_month, embedding_tokens_month, search_storage_gb, log_gb_month]
-    if any(n < 0 for n in nums) or redis_nodes < 0 or search_units < 1:
-        return _error("volumes must be non-negative and search_units at least 1")
+    if any(n < 0 for n in nums) or redis_nodes < 0 or search_replicas < 1 or search_partitions < 1:
+        return _error("volumes must be non-negative; search replicas and partitions at least 1")
     if err := _bad_overrides(overrides):
         return _error(err)
     con = _con(db)
@@ -983,11 +1006,14 @@ def rag_cost(
         )
     elif search_sku in {"basic", "s1"}:
         su = prices.get(f"ai_search/{search_sku}/search_unit")
+        units = search_replicas * search_partitions
+        sla = "read-write SLA" if search_replicas >= 3 else ("read SLA only" if search_replicas == 2 else "no SLA")
         lines.append(
             {
                 "component": f"AI Search ({search_sku})",
-                "monthly_cost": round(su * search_units, 2) if su is not None else None,
-                "detail": f"{search_units} search unit(s), billed whether used or not",
+                "monthly_cost": round(su * units, 2) if su is not None else None,
+                "detail": f"{search_replicas} replica(s) x {search_partitions} partition(s) = {units} search unit(s), "
+                f"billed whether used or not; {sla} (Dedicated needs 2 replicas for a read SLA, 3 for read-write)",
             }
         )
     redis_cost = None
@@ -1033,7 +1059,9 @@ def rag_cost(
         "semantic_cache": cache,
         "missing_inputs": missing_inputs,
         "assumptions": f"{HOURS_PER_MONTH} hours a month; semantic cache hits skip the model call entirely; "
-        "prompt-cache writes not modelled; total covers only the lines with a known cost",
+        "prompt-cache writes not modelled (GPT-5.6 and later charge for them, by 30-minute or 12-hour TTL); "
+        "Serverless search has a read-write SLA built in and can't be migrated to or from Dedicated; "
+        "total covers only the lines with a known cost",
     }
     return prices.finish(_envelope(con, None, None, data))
 

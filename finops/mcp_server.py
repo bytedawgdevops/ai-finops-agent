@@ -149,7 +149,8 @@ def rag_cost(
     search_sku: str = "serverless",
     search_cu_hours_month: float | None = None,
     search_storage_gb: float = 0.0,
-    search_units: int = 1,
+    search_replicas: int = 1,
+    search_partitions: int = 1,
     redis_nodes: int = 0,
     log_gb_month: float = 0.0,
     log_plan: str = "analytics",
@@ -157,7 +158,8 @@ def rag_cost(
     overrides: dict | None = None,
 ) -> dict:
     """Full monthly cost of a RAG application: model tokens, embeddings, AI Search (none, serverless, basic,
-    s1), Redis semantic-cache nodes and Log Analytics (analytics or basic), with cost per conversation and
+    s1; Dedicated billed per replica x partition), Redis semantic-cache nodes and Log Analytics (analytics or
+    basic), with cost per conversation and
     whether the semantic cache pays for itself. Missing prices are listed and left out, never filled in."""
     return tools.rag_cost(
         input_tokens_month,
@@ -169,7 +171,8 @@ def rag_cost(
         search_sku,
         search_cu_hours_month,
         search_storage_gb,
-        search_units,
+        search_replicas,
+        search_partitions,
         redis_nodes,
         log_gb_month,
         log_plan,
