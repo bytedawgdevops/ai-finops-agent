@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import statistics as st
 from datetime import date, timedelta
 from pathlib import Path
@@ -355,4 +357,418 @@ def forecast(
     )
 
 
-TOOLS = [get_spend, get_usage, daily_spend, unit_cost, detect_anomalies, capacity_check, scan_optimizations, forecast]
+# --- Model and budget advice (guide step 14) -------------------------------------------------------
+# Proposed settings: change them to match your organisation's policy.
+PRICE_MAX_AGE_DAYS = 30  # catalog prices older than this make results "stale"
+RETIRE_WINDOW_DAYS = 90  # never recommend a model retiring within this many days
+CACHE_WRITE_SHARE = 0.03  # share of input written to the cache when a what-if turns caching on
+P90_Z = 1.2816  # one-sided 90% normal quantile; assumes independent days
+BUDGET_SCOPES = {"total", "team", "application"}
+MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _window(con, start, end):
+    """The given window, or the last 30 days of billing data."""
+    if start and end:
+        return date.fromisoformat(start), date.fromisoformat(end)
+    e = con.execute("SELECT billing_as_of FROM meta").fetchone()[0]
+    return e - timedelta(days=29), e
+
+
+def _catalog(con) -> dict:
+    cols = [
+        "model",
+        "tier",
+        "pi",
+        "pc",
+        "pw",
+        "po",
+        "context_window",
+        "tools_api",
+        "regions",
+        "retirement_date",
+        "approved",
+        "price_as_of",
+    ]
+    rows = con.execute(
+        "SELECT model, tier, price_input_per_1m, price_cached_per_1m, price_cache_write_per_1m, "
+        "price_output_per_1m, context_window, tools_api, regions, retirement_date, approved, price_as_of "
+        "FROM dim_model_catalog"
+    ).fetchall()
+    return {r[0]: dict(zip(cols, r, strict=True)) for r in rows}
+
+
+def _cost(m: dict, tin, tc, tw, tout) -> float:
+    """Same formula as the pipeline's reconciliation: uncached input, cached input, cache writes, output."""
+    return ((tin - tc - tw) * m["pi"] + tc * m["pc"] + tw * m["pw"] + tout * m["po"]) / 1e6
+
+
+def _mix(con, application, s, e):
+    """The app's token mix in the window, or None if it had no requests."""
+    row = con.execute(
+        "SELECT ANY_VALUE(model), ANY_VALUE(deployment_type), SUM(requests), SUM(input_tokens), "
+        "SUM(cached_input_tokens), SUM(cache_write_tokens), SUM(output_tokens) "
+        "FROM fact_llm_request WHERE application=? AND CAST(ts AS DATE) BETWEEN ? AND ?",
+        [application, s, e],
+    ).fetchone()
+    return None if not row[2] else row
+
+
+def _latest_eval(con, application, model):
+    return con.execute(
+        "SELECT pass_rate, eval_set, cases, eval_date FROM dim_model_eval WHERE application=? AND model=? "
+        "ORDER BY eval_date DESC LIMIT 1",
+        [application, model],
+    ).fetchone()
+
+
+def _price_check(out: dict, catalog: dict, today: date) -> dict:
+    oldest = min(m["price_as_of"] for m in catalog.values())
+    if (today - oldest).days > PRICE_MAX_AGE_DAYS:
+        out["status"] = "stale"
+        out["note"] = f"model prices are from {oldest}, older than {PRICE_MAX_AGE_DAYS} days: refresh the catalog"
+    return out
+
+
+def _exclusions(m: dict, req, region, today: date) -> list[str]:
+    reasons = []
+    if not m["approved"]:
+        reasons.append("not on the approved-models list")
+    if m["retirement_date"] and (m["retirement_date"] - today).days <= RETIRE_WINDOW_DAYS:
+        reasons.append(f"retires {m['retirement_date']}")
+    if region and region not in (m["regions"] or "").split(";"):
+        reasons.append(f"not available in {region}")
+    if req:
+        needs_tools, api, min_ctx = req
+        if m["context_window"] < min_ctx:
+            reasons.append(f"context window {m['context_window']} < {min_ctx} needed")
+        if needs_tools and m["tools_api"] == "responses_only" and api != "responses":
+            reasons.append("tool calling needs the Responses API; this app uses Chat Completions")
+    return reasons
+
+
+def recommend_model(
+    application: str,
+    start: str | None = None,
+    end: str | None = None,
+    region: str | None = None,
+    today: str | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Cheapest approved model that meets the app's needs and passes its quality bar, priced on the
+    app's real token mix. Never recommends a model without an eval result for that app."""
+    con = _con(db)
+    catalog = _catalog(con)
+    if not catalog:
+        return _error("no model catalog loaded (model_catalog.csv)")
+    req_row = con.execute(
+        "SELECT needs_tools, api, min_context_tokens, quality_bar FROM dim_app_requirements WHERE application=?",
+        [application],
+    ).fetchone()
+    if not req_row:
+        return _error(f"no requirements recorded for {application} (app_requirements.csv)")
+    s, e = _window(con, start, end)
+    mix = _mix(con, application, s, e)
+    if not mix:
+        return _error(f"no usage for {application} between {s} and {e}")
+    model, dtype, _req, tin, tc, tw, tout = mix
+    today_d = date.fromisoformat(today) if today else date.today()
+    per_month = 30 / ((e - s).days + 1)
+    bar = req_row[3]
+    if dtype == "provisioned":
+        data = {
+            "application": application,
+            "status": "not_applicable",
+            "reason": "runs on provisioned capacity billed hourly; use capacity_check to size it",
+        }
+        return _price_check(_envelope(con, str(s), str(e), data), catalog, today_d)
+    if model not in catalog:
+        return _error(f"current model {model} is not in the model catalog")
+
+    current_cost = _cost(catalog[model], tin, tc, tw, tout) * per_month
+    cur_eval = _latest_eval(con, application, model)
+    candidates, excluded = [], []
+    for name, m in catalog.items():
+        reasons = _exclusions(m, req_row[:3], region, today_d)
+        if reasons:
+            excluded.append({"model": name, "reasons": reasons})
+            continue
+        ev = _latest_eval(con, application, name)
+        candidates.append(
+            {
+                "model": name,
+                "monthly_cost": round(_cost(m, tin, tc, tw, tout) * per_month, 2),
+                "pass_rate": ev[0] if ev else None,
+                "meets_quality_bar": (ev[0] >= bar) if ev else None,
+                "eval": f"{ev[1]}, {ev[2]} cases, {ev[3]}" if ev else "no eval for this app",
+            }
+        )
+    candidates.sort(key=lambda c: c["monthly_cost"])
+    current_ok = cur_eval is not None and cur_eval[0] >= bar
+    passing = [c for c in candidates if c["meets_quality_bar"]]
+    cheaper_pass = [c for c in passing if c["monthly_cost"] < current_cost and c["model"] != model]
+    best = cheaper_pass[0] if cheaper_pass else None
+    if not current_ok and passing and not best:
+        best = passing[0]  # quality first: the cheapest model that passes, even if it costs more
+    limit = best["monthly_cost"] if best else current_cost
+    untested = [c["model"] for c in candidates if c["pass_rate"] is None and c["monthly_cost"] < limit]
+
+    if best and best["monthly_cost"] < current_cost:
+        status, next_step = "recommended", f"canary {best['model']} on a share of traffic, then switch"
+    elif best:
+        status, next_step = "upgrade_for_quality", f"current model is below the {bar:.0%} bar; move to {best['model']}"
+    elif untested:
+        status, next_step = "candidate_needs_eval", f"run the {application} eval set on: {', '.join(untested)}"
+    else:
+        status, next_step = "keep_current", "no cheaper model passes the quality bar"
+
+    data = {
+        "application": application,
+        "currency": _currency(con),
+        "status": status,
+        "current": {
+            "model": model,
+            "monthly_cost": round(current_cost, 2),
+            "pass_rate": cur_eval[0] if cur_eval else None,
+        },
+        "quality_bar": bar,
+        "recommendation": (
+            {**best, "est_monthly_saving": round(current_cost - best["monthly_cost"], 2)} if best else None
+        ),
+        "needs_eval": untested,
+        "candidates": candidates,
+        "excluded": excluded,
+        "next_step": next_step,
+        "assumptions": "same token mix and cached share as the window, scaled to 30 days; catalog list prices",
+    }
+    return _price_check(_envelope(con, str(s), str(e), data), catalog, today_d)
+
+
+def what_if(
+    application: str,
+    model: str | None = None,
+    cache_rate: float | None = None,
+    volume_change_pct: float = 0.0,
+    start: str | None = None,
+    end: str | None = None,
+    today: str | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Monthly cost of one app now vs a scenario: another model, a cached share of input, a volume change."""
+    if cache_rate is not None and not 0 <= cache_rate <= 0.95:
+        return _error("cache_rate is the cached share of input tokens, between 0 and 0.95")
+    if volume_change_pct <= -100:
+        return _error("volume_change_pct must be greater than -100")
+    con = _con(db)
+    catalog = _catalog(con)
+    if not catalog:
+        return _error("no model catalog loaded (model_catalog.csv)")
+    s, e = _window(con, start, end)
+    mix = _mix(con, application, s, e)
+    if not mix:
+        return _error(f"no usage for {application} between {s} and {e}")
+    cur_model, dtype, _req, tin, tc, tw, tout = mix
+    if dtype == "provisioned":
+        return _error(f"{application} runs on provisioned capacity billed hourly; use capacity_check")
+    new_model = model or cur_model
+    for mdl in {cur_model, new_model}:
+        if mdl not in catalog:
+            return _error(f"model {mdl} is not in the model catalog")
+    today_d = date.fromisoformat(today) if today else date.today()
+    per_month = 30 / ((e - s).days + 1)
+    f = 1 + volume_change_pct / 100
+    n_in, n_out = tin * f, tout * f
+    if cache_rate is None:
+        n_c, n_w = tc * f, tw * f
+    else:
+        n_c, n_w = n_in * cache_rate, (n_in * CACHE_WRITE_SHARE if cache_rate > 0 else 0)
+    now = _cost(catalog[cur_model], tin, tc, tw, tout) * per_month
+    then = _cost(catalog[new_model], n_in, n_c, n_w, n_out) * per_month
+    warnings = _exclusions(catalog[new_model], None, None, today_d)
+    bar = con.execute("SELECT quality_bar FROM dim_app_requirements WHERE application=?", [application]).fetchone()
+    ev = _latest_eval(con, application, new_model)
+    if new_model != cur_model and not ev:
+        warnings.append(f"no eval result for {new_model} on {application}")
+    elif new_model != cur_model and bar and ev[0] < bar[0]:
+        warnings.append(f"{new_model} scored {ev[0]:.0%}, below the {bar[0]:.0%} quality bar")
+    data = {
+        "application": application,
+        "currency": _currency(con),
+        "current": {"model": cur_model, "cached_share": round(tc / tin, 3), "monthly_cost": round(now, 2)},
+        "scenario": {
+            "model": new_model,
+            "cached_share": round(n_c / n_in, 3),
+            "volume_change_pct": volume_change_pct,
+            "monthly_cost": round(then, 2),
+        },
+        "change": round(then - now, 2),
+        "change_pct": round(100 * (then - now) / now, 1) if now else None,
+        "warnings": warnings,
+        "assumptions": f"token mix from the window scaled to 30 days; turning caching on adds cache writes "
+        f"of {CACHE_WRITE_SHARE:.0%} of input",
+    }
+    return _price_check(_envelope(con, str(s), str(e), data), catalog, today_d)
+
+
+def _scope_filter(scope_type: str) -> str:
+    # Column names come only from BUDGET_SCOPES, checked by the callers.
+    return "" if scope_type == "total" else f" AND {scope_type} = ?"
+
+
+def _scope_daily(con, scope_type, scope, s, e) -> dict:
+    params = [s, e] + ([] if scope_type == "total" else [scope])
+    sql = "SELECT charge_date, SUM(effective_cost) FROM fact_ai_cost WHERE charge_date BETWEEN ? AND ?"
+    sql += _scope_filter(scope_type) + " GROUP BY 1"
+    return dict(con.execute(sql, params).fetchall())
+
+
+def _month_bounds(month: str):
+    y, m = int(month[:4]), int(month[5:])
+    first = date(y, m, 1)
+    nxt = date(y + (m == 12), m % 12 + 1, 1)
+    return first, nxt - timedelta(days=1)
+
+
+def budget_status(scope_type: str, scope: str, month: str, as_of: str | None = None, db: Path | None = None) -> dict:
+    """Actual spend vs budget for a month, with alert thresholds crossed and a month-end projection."""
+    if scope_type not in BUDGET_SCOPES:
+        return _error(f"scope_type must be one of {sorted(BUDGET_SCOPES)}")
+    if not MONTH.match(month):
+        return _error("month must be YYYY-MM")
+    con = _con(db)
+    if scope_type == "total":
+        row = con.execute(
+            "SELECT SUM(amount), ANY_VALUE(alert_pcts) FROM dim_budget WHERE scope_type='team' AND month=?", [month]
+        ).fetchone()
+    else:
+        row = con.execute(
+            "SELECT SUM(amount), ANY_VALUE(alert_pcts) FROM dim_budget WHERE scope_type=? AND scope=? AND month=?",
+            [scope_type, scope, month],
+        ).fetchone()
+    if not row or row[0] is None:
+        return _error(f"no budget recorded for {scope_type} {scope} in {month} (budgets.csv)")
+    budget, alerts = row[0], [int(a) for a in (row[1] or "80;100").split(";")]
+    first, last = _month_bounds(month)
+    billing_as_of = con.execute("SELECT billing_as_of FROM meta").fetchone()[0]
+    through = min(last, billing_as_of, date.fromisoformat(as_of) if as_of else last)
+    if through < first:
+        data = {"scope": scope, "month": month, "budget": round(budget, 2), "actual": 0.0}
+        return _envelope(con, str(first), str(first), data, status="partial", note="no billing data for this month yet")
+    daily = _scope_daily(con, scope_type, scope, first, through)
+    days_elapsed, days_in_month = (through - first).days + 1, (last - first).days + 1
+    cum, crossed, d = 0.0, {}, first
+    while d <= through:
+        cum += daily.get(d, 0.0)
+        for a in alerts:
+            if a not in crossed and cum >= budget * a / 100:
+                crossed[a] = str(d)
+        d += timedelta(days=1)
+    actual = cum
+    complete = through == last
+    run_rate = actual / days_elapsed
+    projected = actual if complete else run_rate * days_in_month
+    overrun_date = None
+    if not complete and projected > budget and run_rate > 0 and 100 not in crossed:
+        overrun_date = str(first + timedelta(days=math.ceil(budget / run_rate) - 1))
+    pct = 100 * actual / budget if budget else None
+    state = "over" if actual > budget else ("warning" if pct and pct >= min(alerts) else "ok")
+    data = {
+        "scope_type": scope_type,
+        "scope": scope,
+        "month": month,
+        "currency": _currency(con),
+        "budget": round(budget, 2),
+        "actual": round(actual, 2),
+        "used_pct": round(pct, 1) if pct is not None else None,
+        "state": state,
+        "alerts_crossed": [{"threshold_pct": a, "date": dt} for a, dt in sorted(crossed.items())],
+        "month_complete": complete,
+        "projected_month_end": round(projected, 2),
+        "projected_overrun_date": overrun_date,
+        "method": "projection = month-to-date spend / days elapsed x days in month",
+    }
+    return _envelope(con, str(first), str(through), data)
+
+
+def budget_plan(
+    scope_type: str,
+    scope: str,
+    month: str,
+    growth_pct: float = 0.0,
+    planned_saving_monthly: float = 0.0,
+    apply_recommendations: bool = False,
+    as_of: str | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Suggested budget for a month: trailing 28-day run rate, adjusted for growth and planned savings,
+    with a P50 and P90. The suggested budget is the P90 (proposed rule)."""
+    if scope_type not in BUDGET_SCOPES:
+        return _error(f"scope_type must be one of {sorted(BUDGET_SCOPES)}")
+    if not MONTH.match(month):
+        return _error("month must be YYYY-MM")
+    con = _con(db)
+    end = date.fromisoformat(as_of) if as_of else con.execute("SELECT billing_as_of FROM meta").fetchone()[0]
+    start = end - timedelta(days=27)
+    daily = _scope_daily(con, scope_type, scope, start, end)
+    if not daily:
+        return _error(f"no cost history for {scope_type} {scope}")
+    series = [daily.get(start + timedelta(days=i), 0.0) for i in range(28)]
+    mean, sd = st.mean(series), st.stdev(series)
+    first, last = _month_bounds(month)
+    days = (last - first).days + 1
+
+    rec_savings = []
+    if apply_recommendations:
+        params = [] if scope_type == "total" else [scope]
+        sql = "SELECT DISTINCT application FROM fact_ai_cost WHERE application <> 'Unallocated'"
+        sql += _scope_filter(scope_type)
+        for (app,) in con.execute(sql, params).fetchall():
+            r = recommend_model(app, today=str(end), db=db)
+            rec = (r.get("data") or {}).get("recommendation")
+            if r["status"] != "error" and r["data"]["status"] == "recommended":
+                rec_savings.append({"application": app, "model": rec["model"], "saving": rec["est_monthly_saving"]})
+    saving = planned_saving_monthly + sum(x["saving"] for x in rec_savings)
+    p50 = max(mean * days * (1 + growth_pct / 100) - saving, 0.0)
+    p90 = p50 + P90_Z * sd * days**0.5
+    if scope_type == "total":
+        cur_sql, params = "SELECT SUM(amount) FROM dim_budget WHERE month=? AND scope_type='team'", [month]
+    else:
+        cur_sql = "SELECT SUM(amount) FROM dim_budget WHERE month=? AND scope_type=? AND scope=?"
+        params = [month, scope_type, scope]
+    cur = con.execute(cur_sql, params).fetchone()[0]
+    data = {
+        "scope_type": scope_type,
+        "scope": scope,
+        "month": month,
+        "currency": _currency(con),
+        "baseline_daily_cost": round(mean, 2),
+        "p50": round(p50, 2),
+        "p90": round(p90, 2),
+        "suggested_budget": round(p90, 2),
+        "current_budget": round(cur, 2) if cur is not None else None,
+        "savings_applied": round(saving, 2),
+        "recommendations_applied": rec_savings,
+        "assumptions": {
+            "history": f"28 days to {end}",
+            "growth_pct": growth_pct,
+            "planned_saving_monthly": planned_saving_monthly,
+            "rule": "suggested budget = P90; P90 = P50 + 1.28 x daily sd x sqrt(days), independent days",
+        },
+    }
+    return _envelope(con, str(start), str(end), data)
+
+
+TOOLS = [
+    get_spend,
+    get_usage,
+    daily_spend,
+    unit_cost,
+    detect_anomalies,
+    capacity_check,
+    scan_optimizations,
+    forecast,
+    recommend_model,
+    what_if,
+    budget_status,
+    budget_plan,
+]

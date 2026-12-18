@@ -31,3 +31,13 @@ Edit `requirements.in` / `requirements-dev.in`, then regenerate the hash-pinned 
 
 The synthetic rate card uses Azure OpenAI Global Standard list prices in USD (GPT-6.2 Sol,
 GPT-6.1 Terra, GPT-6 Luna; checked 18 Dec 2026). Replace it with your price-sheet export for real data.
+
+## Model and budget advice (guide step 14)
+
+Four read-only tools answer "which model should this app use?" and "what budget should we set?":
+`recommend_model`, `what_if`, `budget_status` and `budget_plan`. They read four optional inputs in
+`$FINOPS_DATA`: `model_catalog.csv` (prices, context, tool API, regions, retirement, approved flag),
+`app_requirements.csv` (needs and quality bar per app), `model_evals.csv` (eval pass rates per app and
+model) and `budgets.csv`. The synthetic versions are illustrative: replace them with your price sheet,
+approved-models list, your own eval results and your Cost Management budgets. A model is only
+recommended when it has passed that app's eval; cheaper untested models are listed as needing an eval.

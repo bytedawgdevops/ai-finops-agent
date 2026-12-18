@@ -48,6 +48,77 @@ NON_AI_VM = ("vm-intranet-01", 40.0, "Virtual Machines", "Compute", "microsoft.c
 AOAI = ("Azure AI Services", "AI and Machine Learning", "microsoft.cognitiveservices/accounts")
 CACHE_WRITE_SHARE = 0.03  # share of input written to the prompt cache, for apps that use caching
 
+# --- Model and budget advice (guide step 14) -------------------------------------------------------
+# Model catalog: every model the advisor may consider. GPT-6.x prices match RATE_CARD and the published
+# list prices noted above (checked 18 Dec 2026). Rows marked "illustrative" (GPT-5.6 cached/cache-write
+# prices, its context window, regions, retirement dates and approval flags) are made up for testing:
+# replace them with your Azure price sheet, the Foundry model docs and your approved-models list.
+PRICE_AS_OF = "2026-12-18"
+CATALOG_COLUMNS = [
+    "model",
+    "tier",
+    "price_input_per_1m",
+    "price_cached_per_1m",
+    "price_cache_write_per_1m",
+    "price_output_per_1m",
+    "context_window",
+    "max_output_tokens",
+    "tools_api",  # any = tools on Chat Completions and Responses; responses_only = tools need Responses API
+    "regions",
+    "retirement_date",
+    "approved",
+    "source",
+    "price_as_of",
+]
+LIST = "Azure Global Standard list price via third-party trackers"
+MODEL_CATALOG = [
+    ("gpt-6.2-astra", "frontier", 8.00, 0.40, 10.00, 40.00, 1_050_000, 128_000, "responses_only",
+     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+    ("gpt-6-astra", "frontier", 10.00, 1.00, 12.50, 50.00, 1_050_000, 128_000, "responses_only",
+     "eastus2", "", False, LIST + "; approval illustrative", PRICE_AS_OF),
+    ("gpt-6.2-sol", "large", 2.00, 0.10, 2.50, 10.00, 1_050_000, 128_000, "responses_only",
+     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+    ("gpt-6.1-terra", "medium", 1.00, 0.05, 1.25, 5.00, 1_050_000, 128_000, "any",
+     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+    ("gpt-6-luna", "small", 0.10, 0.01, 0.125, 0.50, 1_050_000, 128_000, "any",
+     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+    ("gpt-5.6-terra", "medium", 2.00, 0.20, 2.50, 12.00, 400_000, 128_000, "any",
+     "australiaeast;eastus2", "2027-02-28", True, "input/output list price; rest illustrative", PRICE_AS_OF),
+]  # fmt: skip
+
+# What each app needs from a model. quality_bar = minimum eval pass rate to accept a model.
+APP_REQUIREMENTS = [
+    # application, needs_tools, api, min_context_tokens, quality_bar
+    ("triage-assistant", True, "responses", 32_000, 0.92),
+    ("doc-summariser", False, "chat", 16_000, 0.90),
+    ("intake-classifier", False, "chat", 4_000, 0.95),
+    ("search-assist", False, "chat", 8_000, 0.90),
+]
+
+# Offline eval results (pass rate on each app's own test set). Illustrative numbers: run your own evals.
+MODEL_EVALS = [
+    # application, model, eval_set, cases, pass_rate, eval_date
+    ("triage-assistant", "gpt-6.2-sol", "triage-golden-v3", 200, 0.96, "2026-12-01"),
+    ("triage-assistant", "gpt-6.1-terra", "triage-golden-v3", 200, 0.94, "2026-12-01"),
+    ("triage-assistant", "gpt-6-luna", "triage-golden-v3", 200, 0.81, "2026-12-01"),
+    ("doc-summariser", "gpt-6.1-terra", "summaries-v2", 150, 0.93, "2026-11-15"),
+    ("doc-summariser", "gpt-6-luna", "summaries-v2", 150, 0.86, "2026-11-15"),
+    ("intake-classifier", "gpt-6.2-sol", "intake-labels-v1", 500, 0.98, "2026-10-20"),
+]
+
+# Monthly budgets (illustrative): scope_type is team or application; amounts in BillingCurrency.
+BUDGETS = [
+    # scope_type, scope, month, amount, alert_pcts
+    ("team", "clinical-ops", "2026-11", 800.00, "80;100"),
+    ("team", "records", "2026-11", 450.00, "80;100"),
+    ("team", "intake", "2026-11", 400.00, "80;100"),
+    ("team", "digital", "2026-11", 6_600.00, "80;100"),
+    ("team", "clinical-ops", "2026-12", 800.00, "80;100"),
+    ("team", "records", "2026-12", 450.00, "80;100"),
+    ("team", "intake", "2026-12", 400.00, "80;100"),
+    ("team", "digital", "2026-12", 6_600.00, "80;100"),
+]
+
 
 def hourly_factor(ts: datetime) -> float:
     """Business-hours shape with quiet weekends."""
@@ -134,6 +205,16 @@ def main() -> None:
     pd.DataFrame(
         [{"resource_id": "aoai-prod/search-ptu", "capacity_tokens_per_hour": PTU_CAPACITY_TOKENS_PER_HOUR}]
     ).to_csv(DATA / "capacity.csv", index=False)
+    pd.DataFrame(MODEL_CATALOG, columns=CATALOG_COLUMNS).to_csv(DATA / "model_catalog.csv", index=False)
+    pd.DataFrame(
+        APP_REQUIREMENTS, columns=["application", "needs_tools", "api", "min_context_tokens", "quality_bar"]
+    ).to_csv(DATA / "app_requirements.csv", index=False)
+    pd.DataFrame(MODEL_EVALS, columns=["application", "model", "eval_set", "cases", "pass_rate", "eval_date"]).to_csv(
+        DATA / "model_evals.csv", index=False
+    )
+    pd.DataFrame(BUDGETS, columns=["scope_type", "scope", "month", "amount", "alert_pcts"]).to_csv(
+        DATA / "budgets.csv", index=False
+    )
     print(f"wrote {len(requests)} request rows and {len(billing)} billing rows to {DATA}")
 
 

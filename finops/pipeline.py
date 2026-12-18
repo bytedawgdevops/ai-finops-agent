@@ -11,6 +11,32 @@ OPEN_DATA = Path(os.getenv("FINOPS_OPEN_DATA", Path(__file__).resolve().parent.p
 AI_CATEGORY = "AI and Machine Learning"
 DB = DATA / "finops.duckdb"
 RECONCILE_TOLERANCE = 0.05  # 5% - agree this with your finance partner
+# Table names and schemas below are constants, never user input.
+ADVICE_TABLES = [
+    (
+        "dim_model_catalog",
+        "model_catalog.csv",
+        "model VARCHAR, tier VARCHAR, price_input_per_1m DOUBLE, price_cached_per_1m DOUBLE, "
+        "price_cache_write_per_1m DOUBLE, price_output_per_1m DOUBLE, context_window BIGINT, "
+        "max_output_tokens BIGINT, tools_api VARCHAR, regions VARCHAR, retirement_date DATE, "
+        "approved BOOLEAN, source VARCHAR, price_as_of DATE",
+    ),
+    (
+        "dim_app_requirements",
+        "app_requirements.csv",
+        "application VARCHAR, needs_tools BOOLEAN, api VARCHAR, min_context_tokens BIGINT, quality_bar DOUBLE",
+    ),
+    (
+        "dim_model_eval",
+        "model_evals.csv",
+        "application VARCHAR, model VARCHAR, eval_set VARCHAR, cases BIGINT, pass_rate DOUBLE, eval_date DATE",
+    ),
+    (
+        "dim_budget",
+        "budgets.csv",
+        "scope_type VARCHAR, scope VARCHAR, month VARCHAR, amount DOUBLE, alert_pcts VARCHAR",
+    ),
+]
 
 
 def build(db_path: Path | None = None) -> None:
@@ -30,6 +56,15 @@ def build(db_path: Path | None = None) -> None:
                    SELECT CAST(ts AS TIMESTAMP) AS ts, * EXCLUDE (ts) FROM read_csv_auto(?)""",
         [f["llm_requests.csv"]],
     )
+
+    # Model and budget advice inputs (guide step 14). Optional: an empty table is created when a file is
+    # missing, and the advice tools then say what is not loaded instead of failing the whole build.
+    for table, name, schema in ADVICE_TABLES:
+        path = DATA / name
+        if path.exists():
+            con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM read_csv_auto(?)", [str(path)])  # noqa: S608  # nosec B608
+        else:
+            con.execute(f"CREATE OR REPLACE TABLE {table} ({schema})")
 
     # Service categories from the FinOps toolkit open data, one row per resource type.
     con.execute(

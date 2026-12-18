@@ -69,5 +69,45 @@ def forecast(application: str, horizon_months: int = 3, saving_pct: float = 0.0,
     return tools.forecast(application, horizon_months, saving_pct, price_change_pct)
 
 
+@server.tool(annotations=RO)
+def recommend_model(application: str, region: str | None = None) -> dict:
+    """Which model this application should use: the cheapest approved model that meets its needs
+    (tools, API, context, region) and passes its quality bar on its own eval set, priced on its real
+    token mix for the last 30 days. Status: recommended, upgrade_for_quality, candidate_needs_eval
+    (cheaper models exist but have no eval yet), keep_current or not_applicable (provisioned)."""
+    return tools.recommend_model(application, region=region)
+
+
+@server.tool(annotations=RO)
+def what_if(
+    application: str, model: str | None = None, cache_rate: float | None = None, volume_change_pct: float = 0.0
+) -> dict:
+    """Monthly cost now vs a scenario for one application: another model, a cached share of input
+    (0-0.95) and/or a volume change in percent. Includes governance and quality warnings."""
+    return tools.what_if(application, model, cache_rate, volume_change_pct)
+
+
+@server.tool(annotations=RO)
+def budget_status(scope_type: str, scope: str, month: str) -> dict:
+    """Spend vs budget for a month (YYYY-MM). scope_type: team, application or total (scope ignored).
+    Returns alert thresholds crossed with dates, and a month-end projection."""
+    return tools.budget_status(scope_type, scope, month)
+
+
+@server.tool(annotations=RO)
+def budget_plan(
+    scope_type: str,
+    scope: str,
+    month: str,
+    growth_pct: float = 0.0,
+    planned_saving_monthly: float = 0.0,
+    apply_recommendations: bool = False,
+) -> dict:
+    """Suggested budget for a month (YYYY-MM) with P50 and P90, from the last 28 days of spend,
+    adjusted for growth and savings. apply_recommendations=true subtracts the savings of current
+    model recommendations in the scope."""
+    return tools.budget_plan(scope_type, scope, month, growth_pct, planned_saving_monthly, apply_recommendations)
+
+
 if __name__ == "__main__":
     server.run("stdio")
