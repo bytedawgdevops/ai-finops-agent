@@ -123,8 +123,8 @@ BUDGETS = [
 # Non-model service prices (guide step 16). Every row says where its price came from and whether it was
 # checked against Microsoft's own documentation. Only the Batch discount was: Microsoft's pricing pages load
 # prices dynamically, so the dollar figures are third-party or reported. Region is the one each price is for.
-# A blank price means "not known": the tools report it as missing and never fill it in. Replace with your Azure pricing calculator or Retail Prices
-# API figures for your region, and set verified to True only for those.
+# A blank price means "not known": the tools report it as missing and never fill it in. Replace these with
+# Azure pricing calculator or Retail Prices API figures for your region, and set verified to True for those.
 TRACKER = "third-party pricing tracker, Dec 2026"
 REPORTED = "reported in review feedback, Dec 2026; not found on a Microsoft page"
 SERVICE_PRICE_COLUMNS = ["service", "sku", "meter", "unit", "price", "region", "source", "verified", "price_as_of"]
