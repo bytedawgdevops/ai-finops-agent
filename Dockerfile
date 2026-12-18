@@ -24,6 +24,8 @@ RUN pip install --require-hashes --no-deps --only-binary=:all: -r requirements.t
     && pip uninstall -y pip  # not needed at runtime; removes its own CVEs from the image
 
 COPY finops/ ./finops/
+# Microsoft FinOps toolkit open data (service categories) used to scope AI spend.
+COPY data-ref/ ./data-ref/
 
 # Run as an unprivileged user with no shell login.
 RUN groupadd --system --gid 10001 app \
