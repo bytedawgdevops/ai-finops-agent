@@ -389,11 +389,18 @@ def _catalog(con) -> dict:
         "retirement_date",
         "approved",
         "price_as_of",
+        "source",
+        "pli",
+        "plc",
+        "plo",
+        "pw12",
+        "long_threshold",
     ]
     rows = con.execute(
         "SELECT model, tier, price_input_per_1m, price_cached_per_1m, price_cache_write_per_1m, "
-        "price_output_per_1m, context_window, tools_api, regions, retirement_date, approved, price_as_of "
-        "FROM dim_model_catalog"
+        "price_output_per_1m, context_window, tools_api, regions, retirement_date, approved, price_as_of, "
+        "source, price_long_input_per_1m, price_long_cached_per_1m, price_long_output_per_1m, "
+        "price_cache_write_12h_per_1m, TRY_CAST(long_context_threshold AS BIGINT) FROM dim_model_catalog"
     ).fetchall()
     return {r[0]: dict(zip(cols, r, strict=True)) for r in rows}
 
@@ -957,6 +964,7 @@ def rag_cost(
     log_gb_month: float = 0.0,
     log_plan: str = "analytics",
     conversations_month: int | None = None,
+    long_context_share: float = 0.0,
     today: str | None = None,
     overrides: dict | None = None,
     db: Path | None = None,
@@ -965,8 +973,8 @@ def rag_cost(
     logs, with cost per conversation and whether the semantic cache pays for itself."""
     if search_sku not in SEARCH_SKUS or log_plan not in LOG_PLANS:
         return _error(f"search_sku must be one of {sorted(SEARCH_SKUS)}, log_plan one of {sorted(LOG_PLANS)}")
-    if not 0 <= cached_share <= 0.95 or not 0 <= semantic_cache_hit_rate < 1:
-        return _error("cached_share must be 0-0.95 and semantic_cache_hit_rate 0 to below 1")
+    if not 0 <= cached_share <= 0.95 or not 0 <= semantic_cache_hit_rate < 1 or not 0 <= long_context_share <= 1:
+        return _error("cached_share must be 0-0.95, semantic_cache_hit_rate 0 to below 1, long_context_share 0-1")
     nums = [input_tokens_month, output_tokens_month, embedding_tokens_month, search_storage_gb, log_gb_month]
     if any(n < 0 for n in nums) or redis_nodes < 0 or search_replicas < 1 or search_partitions < 1:
         return _error("volumes must be non-negative; search replicas and partitions at least 1")
@@ -977,11 +985,21 @@ def rag_cost(
     if model not in catalog:
         return _error(f"model {model} is not in the model catalog")
     prices = _Prices(con, date.fromisoformat(today) if today else date.today(), overrides)
-    m, hit = catalog[model], semantic_cache_hit_rate
-    without_cache = _token_month(m, input_tokens_month, output_tokens_month, cached_share)
-    model_cost = _token_month(m, input_tokens_month * (1 - hit), output_tokens_month * (1 - hit), cached_share)
-    lines = [{"component": "model tokens", "monthly_cost": round(model_cost, 2), "detail": f"{model}"}]
+    m, hit, ls = catalog[model], semantic_cache_hit_rate, long_context_share
     missing_inputs = []
+    long_ok = not ls or all(m[k] is not None for k in ("pli", "plc", "plo"))
+    if not long_ok:
+        missing_inputs.append(f"long-context prices for {model}")
+    long_m = {"pi": m["pli"], "pc": m["plc"], "po": m["plo"]} if ls and long_ok else None
+
+    def tokens(tin, tout):
+        short = _token_month(m, tin * (1 - ls), tout * (1 - ls), cached_share)
+        return short + (_token_month(long_m, tin * ls, tout * ls, cached_share) if long_m else 0.0)
+
+    without_cache = tokens(input_tokens_month, output_tokens_month)
+    model_cost = tokens(input_tokens_month * (1 - hit), output_tokens_month * (1 - hit))
+    detail = f"{model}" + (f", {ls:.0%} of tokens in long-context requests" if ls else "")
+    lines = [{"component": "model tokens", "monthly_cost": round(model_cost, 2) if long_ok else None, "detail": detail}]
 
     if embedding_tokens_month:
         p = prices.get("embeddings/text-embedding-3-small/tokens")
@@ -1066,6 +1084,100 @@ def rag_cost(
     return prices.finish(_envelope(con, None, None, data))
 
 
+def agent_loop_cost(
+    requests_month: float,
+    turns: int,
+    model: str,
+    base_tokens: int,
+    tokens_added_per_turn: int,
+    output_tokens_per_turn: int,
+    reasoning_tokens_per_turn: int = 0,
+    turn_models: list[str] | None = None,
+    turn_reasoning_tokens: list[int] | None = None,
+    cached_share: float = 0.0,
+    long_context_threshold: int | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Cost of a multi-turn agent loop. Each turn re-sends the base prompt plus everything added so far:
+    input on turn k = base_tokens + tokens_added_per_turn x k. Reasoning tokens are billed as output.
+    turn_models / turn_reasoning_tokens give a per-turn model and reasoning budget for routed designs.
+    Each turn is priced short- or long-context by its own input tokens."""
+    if not 1 <= turns <= 50:
+        return _error("turns must be 1-50")
+    if min(requests_month, base_tokens, tokens_added_per_turn, output_tokens_per_turn, reasoning_tokens_per_turn) < 0:
+        return _error("volumes and token counts must be non-negative")
+    if not 0 <= cached_share <= 0.95:
+        return _error("cached_share must be 0-0.95")
+    models = turn_models or [model] * turns
+    reasoning = turn_reasoning_tokens or [reasoning_tokens_per_turn] * turns
+    if len(models) != turns or len(reasoning) != turns or min(reasoning) < 0:
+        return _error("turn_models and turn_reasoning_tokens need one entry per turn")
+    con = _con(db)
+    catalog = _catalog(con)
+    unknown = sorted(set(models) - set(catalog))
+    if unknown:
+        return _error(f"models not in the model catalog: {unknown}")
+    rows, missing, unknown_threshold, cost = [], set(), set(), 0.0
+    tin_total = tout_total = 0
+    for k in range(1, turns + 1):
+        mdl, m = models[k - 1], catalog[models[k - 1]]
+        tin = base_tokens + tokens_added_per_turn * k
+        tout = output_tokens_per_turn + reasoning[k - 1]
+        threshold = long_context_threshold or m["long_threshold"]
+        if threshold is None:
+            unknown_threshold.add(mdl)
+            band = "short (threshold not known)"
+        else:
+            band = "long" if tin > threshold else "short"
+        price = m if not band.startswith("long") else {"pi": m["pli"], "pc": m["plc"], "po": m["plo"]}
+        if band == "long" and None in (price["pi"], price["pc"], price["po"]):
+            missing.add(mdl)
+            turn_cost = None
+        else:
+            turn_cost = _token_month(price, tin, tout, cached_share)
+            cost += turn_cost
+        tin_total, tout_total = tin_total + tin, tout_total + tout
+        rows.append(
+            {
+                "turn": k,
+                "model": mdl,
+                "input_tokens": tin,
+                "output_tokens": tout,
+                "band": band,
+                "cost": round(turn_cost, 6) if turn_cost is not None else None,
+            }
+        )
+    by_model = {}
+    for r in rows:
+        by_model[r["model"]] = by_model.get(r["model"], 0.0) + (r["cost"] or 0.0)
+    data = {
+        "currency": _currency(con),
+        "input_tokens_per_request": tin_total,
+        "output_tokens_per_request": tout_total,
+        "cost_per_request": round(cost, 4),
+        "monthly_cost": round(cost * requests_month, 2),
+        "requests_month": requests_month,
+        "cost_by_model_per_request": {k: round(v, 4) for k, v in by_model.items()},
+        "long_context_turns": [r["turn"] for r in rows if r["band"] == "long"],
+        "turns": rows,
+        "complete": not missing,
+        "assumptions": "input on turn k = base + added x k (history re-sent every turn); reasoning billed as "
+        "output; cache writes not modelled; catalog list prices",
+    }
+    out = _envelope(con, None, None, data)
+    notes = []
+    if missing:
+        notes.append(f"long-context prices missing for {sorted(missing)}: those turns are left out of the cost")
+    if unknown_threshold:
+        notes.append(
+            f"long-context threshold not known for {sorted(unknown_threshold)}: turns priced as short-context; "
+            "pass long_context_threshold from the Azure pricing page"
+        )
+    if notes:
+        out["status"], out["note"] = "partial", "; ".join(notes)
+    return out
+
+
 TOOLS = [
     get_spend,
     get_usage,
@@ -1081,4 +1193,5 @@ TOOLS = [
     budget_plan,
     ptu_vs_paygo,
     rag_cost,
+    agent_loop_cost,
 ]

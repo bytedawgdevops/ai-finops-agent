@@ -19,7 +19,9 @@ ADVICE_TABLES = [
         "model VARCHAR, tier VARCHAR, price_input_per_1m DOUBLE, price_cached_per_1m DOUBLE, "
         "price_cache_write_per_1m DOUBLE, price_output_per_1m DOUBLE, context_window BIGINT, "
         "max_output_tokens BIGINT, tools_api VARCHAR, regions VARCHAR, retirement_date DATE, "
-        "approved BOOLEAN, source VARCHAR, price_as_of DATE",
+        "approved BOOLEAN, source VARCHAR, price_as_of DATE, price_long_input_per_1m DOUBLE, "
+        "price_long_cached_per_1m DOUBLE, price_long_output_per_1m DOUBLE, price_cache_write_12h_per_1m DOUBLE, "
+        "long_context_threshold BIGINT",
     ),
     (
         "dim_app_requirements",

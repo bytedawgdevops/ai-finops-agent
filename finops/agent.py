@@ -40,6 +40,7 @@ TOOL_NAMES = [
     "budget_plan",
     "ptu_vs_paygo",
     "rag_cost",
+    "agent_loop_cost",
 ]
 ALLOWED = [f"mcp__finops__{t}" for t in TOOL_NAMES]
 BUDGETS = {
@@ -87,6 +88,11 @@ Rules:
 - AI Search: Serverless is generally available, has a read-write SLA built in, and can't be migrated to or
   from Dedicated. Don't mix Serverless compute units (CUs) with Dedicated search units (SUs). Dedicated needs
   2 replicas for a read SLA and 3 for read-write, and each replica is billed as a search unit.
+- Multi-turn agents: use agent_loop_cost. Every turn re-sends the growing history, so cost grows faster than
+  the number of turns, and reasoning tokens are billed as output. Each request is priced short- or
+  long-context by its own input tokens; long-context requests cost more (on GPT-6 models, input 2x and
+  output 1.5x the short-context rates). Flag turns that cross the threshold, and say when the threshold or
+  long-context prices aren't known.
 - Keep answers short: the answer first, then supporting figures, then any caveat."""
 
 NUM = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")

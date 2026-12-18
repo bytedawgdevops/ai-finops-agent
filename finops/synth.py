@@ -69,21 +69,39 @@ CATALOG_COLUMNS = [
     "approved",
     "source",
     "price_as_of",
+    # Long-context requests (input tokens above the model's threshold) are billed at higher rates.
+    "price_long_input_per_1m",
+    "price_long_cached_per_1m",
+    "price_long_output_per_1m",
+    "price_cache_write_12h_per_1m",
+    "long_context_threshold",  # input tokens per request; published only on the Azure pricing page
 ]
 LIST = "Azure Global Standard list price via third-party trackers"
+# Microsoft Learn (PTU sizing, normalized token weights) gives long-context and 12-hour cache-write prices as
+# fixed multiples of each model's short-context input price. Rows below apply those multiples to the base
+# price, so they are only as verified as the base price. GPT-6.1 Terra and GPT-5.6 aren't in that table.
+WEIGHTS = "; long-context and 12h write = Microsoft Learn weights x base price"
+MS_SOL = "Microsoft Learn: GPT-6 Sol Global Standard example prices (verified)"
 MODEL_CATALOG = [
+    # model, tier, in, cached, 30m write, out, context, max out, tools_api, regions, retires, approved, source,
+    # as of, long in, long cached, long out, 12h write, long-context threshold (blank = not known)
     ("gpt-6.2-astra", "frontier", 8.00, 0.40, 10.00, 40.00, 1_050_000, 128_000, "responses_only",
-     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+     "australiaeast;eastus2", "", True, LIST + WEIGHTS, PRICE_AS_OF, 16.00, 0.80, 60.00, 20.00, None),
     ("gpt-6-astra", "frontier", 10.00, 1.00, 12.50, 50.00, 1_050_000, 128_000, "responses_only",
-     "eastus2", "", False, LIST + "; approval illustrative", PRICE_AS_OF),
+     "eastus2", "", False, LIST + "; approval illustrative" + WEIGHTS, PRICE_AS_OF, 20.00, 2.00, 75.00, 25.00,
+     None),
     ("gpt-6.2-sol", "large", 2.00, 0.10, 2.50, 10.00, 1_050_000, 128_000, "responses_only",
-     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+     "australiaeast;eastus2", "", True, LIST + WEIGHTS, PRICE_AS_OF, 4.00, 0.20, 15.00, 5.00, None),
+    ("gpt-6-sol", "large", 2.00, 0.20, 2.50, 10.00, 1_050_000, 128_000, "any",
+     "australiaeast;eastus2", "", False, MS_SOL + "; approval illustrative", PRICE_AS_OF, 4.00, 0.40, 15.00,
+     5.00, None),
     ("gpt-6.1-terra", "medium", 1.00, 0.05, 1.25, 5.00, 1_050_000, 128_000, "any",
-     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF, None, None, None, None, None),
     ("gpt-6-luna", "small", 0.10, 0.01, 0.125, 0.50, 1_050_000, 128_000, "any",
-     "australiaeast;eastus2", "", True, LIST, PRICE_AS_OF),
+     "australiaeast;eastus2", "", True, LIST + WEIGHTS, PRICE_AS_OF, 0.20, 0.02, 0.75, 0.25, None),
     ("gpt-5.6-terra", "medium", 2.00, 0.20, 2.50, 12.00, 400_000, 128_000, "any",
-     "australiaeast;eastus2", "2027-02-28", True, "input/output list price; rest illustrative", PRICE_AS_OF),
+     "australiaeast;eastus2", "2027-02-28", True, "input/output list price; rest illustrative", PRICE_AS_OF,
+     None, None, None, None, None),
 ]  # fmt: skip
 
 # What each app needs from a model. quality_bar = minimum eval pass rate to accept a model.

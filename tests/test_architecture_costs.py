@@ -120,3 +120,54 @@ def test_batch_price_is_verified():
     d = t.ptu_vs_paygo(application="triage-assistant", async_share=0.5, today=T)["data"]
     batch = next(p for p in d["prices_used"] if p["price"] == "aoai_batch/global/discount")
     assert batch["verified"] is True and d["batch_saving_monthly"] == pytest.approx(621.74 * 0.25, abs=0.01)
+
+
+LOOP = {"requests_month": 10_000, "turns": 8, "model": "gpt-6.2-astra", "base_tokens": 3000,
+        "tokens_added_per_turn": 1500, "output_tokens_per_turn": 400, "reasoning_tokens_per_turn": 1500}  # fmt: skip
+
+
+# Multi-turn loop: history re-sent every turn, reasoning billed as output
+def test_agent_loop_cost_matches_hand_calculation():
+    d = t.agent_loop_cost(**LOOP)["data"]
+    assert d["input_tokens_per_request"] == 78_000  # sum of 3,000 + 1,500k for k = 1..8
+    assert d["output_tokens_per_request"] == 15_200  # 8 x (400 + 1,500)
+    assert d["cost_per_request"] == pytest.approx(1.232) and d["monthly_cost"] == 12_320.0
+
+
+def test_agent_loop_routed_design():
+    routed = {**LOOP, "requests_month": 20_000, "turns": 6, "turn_models": ["gpt-6.1-terra"] * 5 + ["gpt-6.2-astra"],
+              "turn_reasoning_tokens": [300] * 5 + [1500]}  # fmt: skip
+    d = t.agent_loop_cost(**routed)["data"]
+    assert d["cost_per_request"] == pytest.approx(0.227, abs=0.001) and d["monthly_cost"] == pytest.approx(4540.0)
+    assert set(d["cost_by_model_per_request"]) == {"gpt-6.1-terra", "gpt-6.2-astra"}
+
+
+# Turns over the threshold use long-context prices; an unknown threshold is flagged
+def test_long_context_turns():
+    r = t.agent_loop_cost(**LOOP)
+    assert r["status"] == "partial" and "threshold not known" in r["note"]
+    d = t.agent_loop_cost(**LOOP, long_context_threshold=12_000)["data"]
+    assert d["long_context_turns"] == [7, 8]  # inputs 13,500 and 15,000
+    assert d["cost_per_request"] == pytest.approx(1.536)  # +2x input and +1.5x output on two turns
+
+
+def test_long_context_missing_prices_left_out():
+    r = t.agent_loop_cost(**{**LOOP, "model": "gpt-6.1-terra"}, long_context_threshold=12_000)
+    assert r["status"] == "partial" and "long-context prices missing" in r["note"]
+    assert not r["data"]["complete"] and [x["cost"] for x in r["data"]["turns"]][-2:] == [None, None]
+    d = t.rag_cost(**{**RAG, "model": "gpt-6.2-sol"}, long_context_share=0.25)["data"]
+    assert d["lines"][0]["monthly_cost"] == 170.0  # 75% short at $2/$10 + 25% long at $4/$15
+    assert t.rag_cost(**RAG, long_context_share=0.25)["data"]["lines"][0]["monthly_cost"] is None
+
+
+def test_agent_loop_validation():
+    assert t.agent_loop_cost(**{**LOOP, "turns": 0})["status"] == "error"
+    assert t.agent_loop_cost(**LOOP, turn_models=["gpt-6.2-astra"])["status"] == "error"
+    assert t.agent_loop_cost(**LOOP, turn_models=["nope"] * 8)["status"] == "error"
+
+
+# GPT-6 Sol prices come from Microsoft's own documentation
+def test_gpt6_sol_catalog_row():
+    m = t._catalog(t._con())["gpt-6-sol"]
+    assert (m["pi"], m["pc"], m["po"], m["pli"], m["plo"]) == (2.0, 0.2, 10.0, 4.0, 15.0)
+    assert "verified" in m["source"]

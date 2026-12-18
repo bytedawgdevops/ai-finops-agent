@@ -155,12 +155,14 @@ def rag_cost(
     log_gb_month: float = 0.0,
     log_plan: str = "analytics",
     conversations_month: int | None = None,
+    long_context_share: float = 0.0,
     overrides: dict | None = None,
 ) -> dict:
     """Full monthly cost of a RAG application: model tokens, embeddings, AI Search (none, serverless, basic,
     s1; Dedicated billed per replica x partition), Redis semantic-cache nodes and Log Analytics (analytics or
     basic), with cost per conversation and
-    whether the semantic cache pays for itself. Missing prices are listed and left out, never filled in."""
+    whether the semantic cache pays for itself. long_context_share = share of tokens in long-context requests.
+    Missing prices are listed and left out, never filled in."""
     return tools.rag_cost(
         input_tokens_month,
         output_tokens_month,
@@ -177,7 +179,41 @@ def rag_cost(
         log_gb_month,
         log_plan,
         conversations_month,
+        long_context_share,
         overrides=overrides,
+    )
+
+
+@server.tool(annotations=RO)
+def agent_loop_cost(
+    requests_month: float,
+    turns: int,
+    model: str,
+    base_tokens: int,
+    tokens_added_per_turn: int,
+    output_tokens_per_turn: int,
+    reasoning_tokens_per_turn: int = 0,
+    turn_models: list[str] | None = None,
+    turn_reasoning_tokens: list[int] | None = None,
+    cached_share: float = 0.0,
+    long_context_threshold: int | None = None,
+) -> dict:
+    """Cost per request and per month of a multi-turn agent loop, where every turn re-sends the growing
+    history (input on turn k = base_tokens + tokens_added_per_turn x k) and reasoning is billed as output.
+    turn_models and turn_reasoning_tokens (one entry per turn) model routed designs. Turns whose input
+    exceeds the long-context threshold are priced at long-context rates."""
+    return tools.agent_loop_cost(
+        requests_month,
+        turns,
+        model,
+        base_tokens,
+        tokens_added_per_turn,
+        output_tokens_per_turn,
+        reasoning_tokens_per_turn,
+        turn_models,
+        turn_reasoning_tokens,
+        cached_share,
+        long_context_threshold,
     )
 
 
