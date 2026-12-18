@@ -37,6 +37,11 @@ def _envelope(con, start, end, data, status="ok", note=None) -> dict:
     return out
 
 
+def _currency(con) -> str:
+    """Billing currency from the data (FOCUS BillingCurrency), never assumed."""
+    return con.execute("SELECT currency FROM meta").fetchone()[0] or "unknown"
+
+
 def _error(reason: str) -> dict:
     return {"status": "error", "reason": reason, "data": None}
 
@@ -51,7 +56,7 @@ def get_spend(start: str, end: str, group_by: str = "team", db: Path | None = No
     rows = con.execute(sql + " ORDER BY 2 DESC", [start, end]).fetchall()
     total = sum(r[1] for r in rows)
     data = {
-        "currency": "AUD",
+        "currency": _currency(con),
         "total": round(total, 2),
         "rows": [
             {"dimension": d, "cost": round(c, 2), "share_pct": round(100 * c / total, 1) if total else None}
@@ -121,7 +126,7 @@ def daily_spend(start: str, end: str, group_by: str = "team", db: Path | None = 
     sql = f"SELECT charge_date, {group_by}, SUM(effective_cost) FROM fact_ai_cost WHERE charge_date BETWEEN ? AND ?"  # noqa: S608  # nosec B608
     rows = con.execute(sql + " GROUP BY 1, 2 ORDER BY 1, 2", [start, end]).fetchall()
     data = {
-        "currency": "AUD",
+        "currency": _currency(con),
         "group_by": group_by,
         "rows": [{"date": str(d), "dimension": g, "cost": round(c, 2)} for d, g, c in rows],
     }
@@ -246,10 +251,12 @@ def scan_optimizations(start: str, end: str, db: Path | None = None) -> dict:
         WHERE CAST(q.ts AS DATE) BETWEEN ? AND ? GROUP BY 1, 2, 3""",
         [start, end],
     ).fetchall()
+    # Right-sizing target: the cheapest small-tier standard model in the rate card.
     small = con.execute(
-        "SELECT price_input_per_1m, price_output_per_1m FROM dim_rate_card "
-        "WHERE model='small-model' AND deployment_type='standard'"
+        "SELECT model, price_input_per_1m, price_output_per_1m FROM dim_rate_card "
+        "WHERE tier='small' AND deployment_type='standard' ORDER BY price_input_per_1m LIMIT 1"
     ).fetchone()
+    tiers = dict(con.execute("SELECT model, ANY_VALUE(tier) FROM dim_rate_card GROUP BY 1").fetchall())
     per_month = 30 / days
     recs = []
     for app, model, dtype, req, tin, tout, tc, repeat, pin, pc, pout in rows:
@@ -263,21 +270,21 @@ def scan_optimizations(start: str, end: str, db: Path | None = None) -> dict:
                     "lever": "prompt caching",
                     "evidence": f"{repeat:.0%} of prompts share a prefix; cached share is {tc / tin:.0%}",
                     "est_monthly_saving": round(cacheable * (pin - pc) / 1e6 * per_month, 2),
-                    "quality_risk": "none expected (same prompt, same output)",
+                    "quality_risk": "none expected (same prompt, same output); saving is before cache-write charges",
                     "confidence": "medium",
                 }
             )
-        if model == "large-model" and tout / req <= 20 and tin / req <= 1000:
+        if small and tiers.get(model) == "large" and tout / req <= 20 and tin / req <= 1000:
             now = ((tin - tc) * pin + tc * pc + tout * pout) / 1e6
-            alt = (tin * small[0] + tout * small[1]) / 1e6
+            alt = (tin * small[1] + tout * small[2]) / 1e6
             recs.append(
                 {
                     "application": app,
                     "lever": "model right-sizing",
                     "evidence": f"avg {tin / req:.0f} input / {tout / req:.0f} output tokens per request "
-                    "on a large model (short, structured task)",
+                    f"on {model}, a large-tier model (short, structured task); compare {small[0]}",
                     "est_monthly_saving": round((now - alt) * per_month, 2),
-                    "quality_risk": "run an accuracy evaluation on the small model before switching",
+                    "quality_risk": "run an accuracy evaluation on the smaller model before switching",
                     "confidence": "medium",
                 }
             )
@@ -293,7 +300,7 @@ def scan_optimizations(start: str, end: str, db: Path | None = None) -> dict:
                 }
             )
     recs.sort(key=lambda r: r["est_monthly_saving"] or 0, reverse=True)
-    return _envelope(con, start, end, {"currency": "AUD", "recommendations": recs})
+    return _envelope(con, start, end, {"currency": _currency(con), "recommendations": recs})
 
 
 def forecast(
@@ -336,7 +343,7 @@ def forecast(
         str(end),
         {
             "application": application,
-            "currency": "AUD",
+            "currency": _currency(con),
             "points": points,
             "assumptions": {
                 "baseline_daily_cost": round(mean, 2),

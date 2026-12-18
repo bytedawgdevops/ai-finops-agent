@@ -74,7 +74,8 @@ def build(db_path: Path | None = None) -> None:
     )
     con.execute("""
         CREATE OR REPLACE TABLE meta AS
-        SELECT MAX(charge_date) AS billing_as_of, (SELECT MAX(ts) FROM fact_llm_request) AS usage_as_of
+        SELECT MAX(charge_date) AS billing_as_of, (SELECT MAX(ts) FROM fact_llm_request) AS usage_as_of,
+               ANY_VALUE(currency) AS currency
         FROM fact_ai_cost""")
     bad = con.execute("SELECT COUNT(*) FROM data_quality WHERE status <> 'ok'").fetchone()[0]
     days = con.execute("SELECT COUNT(*) FROM data_quality").fetchone()[0]

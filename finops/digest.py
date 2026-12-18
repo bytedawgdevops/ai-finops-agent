@@ -28,7 +28,7 @@ def draft_report(start: str, end: str) -> str:
     opts = t.scan_optimizations((date.fromisoformat(end) - timedelta(days=29)).isoformat(), end)
     lines = [
         f"# AI spend digest, {start} to {end}",
-        f"Data as of {spend['data_as_of']} (status: {spend['status']}). Currency AUD.",
+        f"Data as of {spend['data_as_of']} (status: {spend['status']}). Currency {spend['data']['currency']}.",
         "",
         f"## Spend by team (total {spend['data']['total']:,.2f})",
         "| Team | Cost | Share |",

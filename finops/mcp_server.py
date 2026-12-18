@@ -11,7 +11,7 @@ from finops import tools
 server = MCPServer(
     name="finops-tools",
     instructions="Read-only AI FinOps tools. Every figure you report must come from a tool result. "
-    "Dates are ISO (YYYY-MM-DD). Currency is AUD.",
+    "Dates are ISO (YYYY-MM-DD). Amounts are in the currency each result reports.",
 )
 RO = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
 

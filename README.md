@@ -29,4 +29,5 @@ Edit `requirements.in` / `requirements-dev.in`, then regenerate the hash-pinned 
   verified, smoke test, live tests) and production (manual approval).
 - `codeql.yml`: CodeQL security-extended for Python and the workflows themselves.
 
-Prices in the synthetic rate card are illustrative, not real.
+The synthetic rate card uses Azure OpenAI Global Standard list prices in USD (GPT-6.2 Sol,
+GPT-6.1 Terra, GPT-6 Luna; checked 18 Dec 2026). Replace it with your price-sheet export for real data.
