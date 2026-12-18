@@ -1,6 +1,9 @@
 # Changes to pipelines, the container and dependency pins need an owner's review.
 # Replace the placeholder with your GitHub username or team.
-/.github/          @YOUR_GITHUB_USERNAME
-/Dockerfile        @YOUR_GITHUB_USERNAME
-/requirements*.txt @YOUR_GITHUB_USERNAME
-/finops/agent.py   @YOUR_GITHUB_USERNAME
+/.github/                @bytedawgdevops
+/Dockerfile              @bytedawgdevops
+/requirements*.in        @bytedawgdevops
+/requirements*.txt       @bytedawgdevops
+/finops/agent.py         @bytedawgdevops
+/finops/mcp_server.py    @bytedawgdevops
+/finops/tools.py         @bytedawgdevops
