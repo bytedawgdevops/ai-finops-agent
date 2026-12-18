@@ -6,6 +6,9 @@ from pathlib import Path
 import duckdb
 
 DATA = Path(os.getenv("FINOPS_DATA", Path(__file__).resolve().parent.parent / "data"))
+# Microsoft FinOps toolkit open data (Services.csv): maps resource types to FOCUS service categories.
+OPEN_DATA = Path(os.getenv("FINOPS_OPEN_DATA", Path(__file__).resolve().parent.parent / "data-ref" / "finops-toolkit"))
+AI_CATEGORY = "AI and Machine Learning"
 DB = DATA / "finops.duckdb"
 RECONCILE_TOLERANCE = 0.05  # 5% - agree this with your finance partner
 
@@ -28,23 +31,54 @@ def build(db_path: Path | None = None) -> None:
         [f["llm_requests.csv"]],
     )
 
-    # Allocate each FOCUS charge line by its 'app' tag. Untagged spend stays 'Unallocated'.
+    # Service categories from the FinOps toolkit open data, one row per resource type.
+    con.execute(
+        """CREATE OR REPLACE TABLE dim_services AS
+           SELECT lower(ResourceType) AS resource_type, ANY_VALUE(ServiceCategory) AS service_category,
+                  ANY_VALUE(ServiceName) AS service_name
+           FROM read_csv_auto(?) WHERE ResourceType IS NOT NULL GROUP BY 1""",
+        [str(OPEN_DATA / "Services.csv")],
+    )
+
+    # Classify every FOCUS charge line, then keep the AI scope:
+    #   in scope = ServiceCategory is AI (from the row, else from open data by x_ResourceType)
+    #              OR the line is tagged to a known AI application (supporting infra such as AI Search).
+    # Allocate in-scope lines by their 'app' tag. Untagged AI spend stays 'Unallocated'.
     con.execute(
         """
-        CREATE OR REPLACE TABLE fact_ai_cost AS
+        CREATE OR REPLACE TABLE all_costs AS
         WITH raw AS (
             SELECT CAST(ChargePeriodStart AS DATE) AS charge_date, ServiceName AS service,
+                   NULLIF(TRIM(CAST(ServiceCategory AS VARCHAR)), '') AS row_category,
+                   lower(CAST(x_ResourceType AS VARCHAR)) AS resource_type,
                    ResourceId AS resource_id, BilledCost AS billed_cost,
                    EffectiveCost AS effective_cost, BillingCurrency AS currency,
                    json_extract_string(Tags, '$.app') AS tag_app
             FROM read_csv_auto(?)
         )
-        SELECT r.charge_date, r.service, r.resource_id, r.billed_cost, r.effective_cost, r.currency,
-               COALESCE(a.team, 'Unallocated') AS team,
-               COALESCE(a.application, 'Unallocated') AS application,
-               a.team IS NOT NULL AS allocated
-        FROM raw r LEFT JOIN dim_allocation a ON r.tag_app = a.tag_app""",
+        SELECT r.*, COALESCE(r.row_category, s.service_category, 'Unknown') AS service_category,
+               a.team, a.application
+        FROM raw r
+        LEFT JOIN dim_services s ON r.resource_type = s.resource_type
+        LEFT JOIN dim_allocation a ON r.tag_app = a.tag_app""",
         [f["focus_billing.csv"]],
+    )
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE fact_ai_cost AS
+        SELECT charge_date, service, service_category, resource_id, billed_cost, effective_cost, currency,
+               COALESCE(team, 'Unallocated') AS team, COALESCE(application, 'Unallocated') AS application,
+               team IS NOT NULL AS allocated
+        FROM all_costs WHERE service_category = ? OR application IS NOT NULL""",
+        [AI_CATEGORY],
+    )
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE scope_summary AS
+        SELECT service_category, (service_category = ? OR application IS NOT NULL) AS in_ai_scope,
+               COUNT(*) AS charge_lines, SUM(effective_cost) AS effective_cost
+        FROM all_costs GROUP BY 1, 2""",
+        [AI_CATEGORY],
     )
 
     # Reconciliation: token-priced cost vs billed cost, per pay-as-you-go resource per day.

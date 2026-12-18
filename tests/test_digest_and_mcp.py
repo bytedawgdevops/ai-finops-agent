@@ -43,7 +43,7 @@ def test_stale_pending_digest_expires():
 
 def test_digest_numbers_come_from_tools():
     body = digest.draft_report("2026-11-24", "2026-11-30")
-    assert "1,902.30" in body and "prompt caching" in body
+    assert "1,919.80" in body and "prompt caching" in body
 
 
 def test_mcp_server_lists_and_calls_tools():

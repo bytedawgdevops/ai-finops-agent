@@ -39,6 +39,13 @@ APPS = [
     ("search-assist", "digital", "gpt-6-luna", "provisioned", "aoai-prod/search-ptu", 150, 2500, 300, 0.30, False),
 ]
 UNTAGGED = ("aoai-dev/sandbox", 9.0)  # resource with no tags, USD per day
+# Supporting and non-AI rows, so the scope rules are exercised (see pipeline.py):
+#  - AI Search is "Analytics" in the toolkit's Services open data, but is tagged to an AI app -> in scope
+#  - the intranet VM is untagged "Compute" -> out of scope
+#  - the sandbox row has no ServiceCategory, so it is classified from x_ResourceType via open data -> AI
+AI_SEARCH = ("aisearch-triage", 2.50, "Azure AI Search", "Analytics", "microsoft.search/searchservices")
+NON_AI_VM = ("vm-intranet-01", 40.0, "Virtual Machines", "Compute", "microsoft.compute/virtualmachines")
+AOAI = ("Azure AI Services", "AI and Machine Learning", "microsoft.cognitiveservices/accounts")
 CACHE_WRITE_SHARE = 0.03  # share of input written to the prompt cache, for apps that use caching
 
 
@@ -95,8 +102,14 @@ def main() -> None:
         for (res, app, team, dtype), cost in daily_cost.items():
             if dtype == "provisioned":
                 cost = PTU_HOURLY_COST * 24
-            billing.append(focus_row(day, res, cost, {"app": app, "team": team}))
-        billing.append(focus_row(day, UNTAGGED[0], UNTAGGED[1] * rng.uniform(0.9, 1.1), {}))
+            billing.append(focus_row(day, res, cost, {"app": app, "team": team}, *AOAI))
+        billing.append(focus_row(day, UNTAGGED[0], UNTAGGED[1] * rng.uniform(0.9, 1.1), {}, AOAI[0], "", AOAI[2]))
+        name, daily, service, category, rtype = AI_SEARCH
+        billing.append(
+            focus_row(day, name, daily, {"app": "triage-assistant", "team": "clinical-ops"}, service, category, rtype)
+        )
+        name, daily, service, category, rtype = NON_AI_VM
+        billing.append(focus_row(day, name, daily, {}, service, category, rtype))
 
     pd.DataFrame(requests).to_csv(DATA / "llm_requests.csv", index=False)
     pd.DataFrame(billing).to_csv(DATA / "focus_billing.csv", index=False)
@@ -124,12 +137,16 @@ def main() -> None:
     print(f"wrote {len(requests)} request rows and {len(billing)} billing rows to {DATA}")
 
 
-def focus_row(day: date, resource: str, cost: float, tags: dict) -> dict:
+def focus_row(
+    day: date, resource: str, cost: float, tags: dict, service: str, category: str, resource_type: str
+) -> dict:
     """A subset of FOCUS columns, named as in the FOCUS spec."""
     return {
         "ChargePeriodStart": f"{day.isoformat()}T00:00:00Z",
         "ChargePeriodEnd": f"{(day + timedelta(days=1)).isoformat()}T00:00:00Z",
-        "ServiceName": "Azure OpenAI",
+        "ServiceName": service,
+        "ServiceCategory": category,
+        "x_ResourceType": resource_type,
         "ResourceId": resource,
         "BilledCost": round(cost, 4),
         "EffectiveCost": round(cost, 4),
