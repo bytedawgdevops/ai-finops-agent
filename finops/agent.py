@@ -38,6 +38,8 @@ TOOL_NAMES = [
     "what_if",
     "budget_status",
     "budget_plan",
+    "ptu_vs_paygo",
+    "rag_cost",
 ]
 ALLOWED = [f"mcp__finops__{t}" for t in TOOL_NAMES]
 BUDGETS = {
@@ -65,6 +67,12 @@ Rules:
   the saving, the eval pass rate against the quality bar, and the next step.
 - Budget advice: use budget_status for spend vs budget and budget_plan for a suggested budget. Give the
   suggested budget with its P50 and P90 and the assumptions the tool lists. You suggest; people approve.
+- Architecture costs: use ptu_vs_paygo for provisioned vs pay-as-you-go and rag_cost for the full cost of a
+  RAG application. If inputs you need are not given (input/output split, peak load, cache hit rate, search
+  usage), ask for them or show the result for a stated range. Name every price the tool marks unverified,
+  and list missing prices as not included; never supply a price yourself unless the user gave it (pass it
+  in overrides). Never recommend turning off logging or tracing to save money without the log volume and
+  its cost from a tool; prefer sampling, redaction, cheaper log plans and shorter retention.
 - Keep answers short: the answer first, then supporting figures, then any caveat."""
 
 NUM = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?")

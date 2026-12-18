@@ -758,6 +758,286 @@ def budget_plan(
     return _envelope(con, str(start), str(end), data)
 
 
+# --- PTU vs pay-as-you-go and full RAG cost (guide step 16) -----------------------------------------
+HOURS_PER_MONTH = 730
+PTU_MIN = {"global": 15, "data_zone": 15}  # current models, Microsoft PTU sizing docs; regional varies by model
+PTU_STEP = 5
+PTU_DEPLOYMENTS = {"global", "data_zone", "regional"}
+SEARCH_SKUS = {"none", "serverless", "basic", "s1"}
+LOG_PLANS = {"analytics", "basic"}
+
+
+class _Prices:
+    """Looks up service prices and records which were used, missing, unverified or stale."""
+
+    def __init__(self, con, today: date, overrides: dict | None):
+        rows = con.execute(
+            "SELECT service, sku, meter, unit, price, source, verified, price_as_of FROM dim_service_prices"
+        ).fetchall()
+        self.rows = {f"{s}/{k}/{m}": (u, p, src, v, a) for s, k, m, u, p, src, v, a in rows}
+        self.overrides, self.today = overrides or {}, today
+        self.used, self.missing, self.unverified, self.stale = [], [], [], []
+
+    def get(self, key: str) -> float | None:
+        if key in self.overrides:
+            self.used.append({"price": key, "value": self.overrides[key], "source": "supplied with the question"})
+            return float(self.overrides[key])
+        row = self.rows.get(key)
+        if not row or row[1] is None:
+            self.missing.append(key)
+            return None
+        unit, price, source, verified, as_of = row
+        self.used.append(
+            {"price": key, "value": price, "unit": unit, "source": source, "verified": verified, "as_of": str(as_of)}
+        )
+        if not verified:
+            self.unverified.append(key)
+        if (self.today - as_of).days > PRICE_MAX_AGE_DAYS:
+            self.stale.append(key)
+        return price
+
+    def finish(self, out: dict) -> dict:
+        out["data"]["prices_used"] = self.used
+        notes = []
+        if self.missing:
+            notes.append(f"missing prices, left out of the total: {sorted(set(self.missing))}")
+        if self.unverified:
+            notes.append(
+                f"unverified prices (not checked against Microsoft's price list): {sorted(set(self.unverified))}"
+            )
+        if self.stale:
+            out["status"] = "stale"
+            notes.append(f"prices older than {PRICE_MAX_AGE_DAYS} days: {sorted(set(self.stale))}")
+        elif (self.missing or self.unverified) and out["status"] == "ok":
+            out["status"] = "partial"
+        if notes:
+            out["note"] = "; ".join(notes + ([out["note"]] if out.get("note") else []))
+        return out
+
+
+def _bad_overrides(overrides) -> str | None:
+    if overrides is None:
+        return None
+    if not isinstance(overrides, dict) or not all(
+        isinstance(k, str) and isinstance(v, int | float) and v >= 0 for k, v in overrides.items()
+    ):
+        return "overrides must map 'service/sku/meter' to a non-negative price"
+    return None
+
+
+def _token_month(m: dict, tin: float, tout: float, cached_share: float) -> float:
+    """Monthly token cost for a hypothetical workload (cache writes not modelled)."""
+    cached = tin * cached_share
+    return ((tin - cached) * m["pi"] + cached * m["pc"] + tout * m["po"]) / 1e6
+
+
+def ptu_vs_paygo(
+    application: str | None = None,
+    input_tokens_month: float | None = None,
+    output_tokens_month: float | None = None,
+    model: str | None = None,
+    cached_share: float = 0.0,
+    deployment: str = "global",
+    ptus: int | None = None,
+    async_share: float = 0.0,
+    today: str | None = None,
+    overrides: dict | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Monthly cost of a provisioned (PTU) deployment vs pay-as-you-go for the same tokens, for an existing
+    application (last 30 days) or a hypothetical workload. PTUs are billed every hour, used or not."""
+    if deployment not in PTU_DEPLOYMENTS:
+        return _error(f"deployment must be one of {sorted(PTU_DEPLOYMENTS)}")
+    if not 0 <= cached_share <= 0.95 or not 0 <= async_share <= 1:
+        return _error("cached_share must be 0-0.95 and async_share 0-1")
+    if err := _bad_overrides(overrides):
+        return _error(err)
+    if ptus is None:
+        if deployment not in PTU_MIN:
+            return _error("give ptus for a regional deployment: its minimum varies by model")
+        ptus, ptu_note = PTU_MIN[deployment], "smallest deployment allowed; the PTUs you need come from peak load"
+    else:
+        floor = PTU_MIN.get(deployment, 1)
+        if ptus < floor or (deployment in PTU_MIN and ptus % PTU_STEP):
+            return _error(f"{deployment} deployments start at {floor} PTUs in steps of {PTU_STEP}")
+        ptu_note = "PTU count as given"
+    con = _con(db)
+    catalog = _catalog(con)
+    today_d = date.fromisoformat(today) if today else date.today()
+    start = end = None
+    if application:
+        s, e = _window(con, None, None)
+        mix = _mix(con, application, s, e)
+        if not mix:
+            return _error(f"no usage for {application} in the last 30 days of data")
+        model, dtype, _req, tin, tc, tw, tout = mix
+        if dtype == "provisioned":
+            return _error(f"{application} already runs on provisioned capacity; use capacity_check")
+        paygo = _cost(catalog[model], tin, tc, tw, tout) * 30 / ((e - s).days + 1)
+        start, end = str(s), str(e)
+        basis = f"{application}'s token mix for {s} to {e}, scaled to 30 days"
+    else:
+        if input_tokens_month is None or output_tokens_month is None or not model:
+            return _error("give application, or input_tokens_month, output_tokens_month and model")
+        if input_tokens_month < 0 or output_tokens_month < 0:
+            return _error("token volumes must be non-negative")
+        if model not in catalog:
+            return _error(f"model {model} is not in the model catalog")
+        paygo = _token_month(catalog[model], input_tokens_month, output_tokens_month, cached_share)
+        basis = "the token volumes given"
+
+    prices = _Prices(con, today_d, overrides)
+    rate = prices.get(f"aoai_ptu/{deployment}/hourly")
+    discount = prices.get("aoai_ptu/global/reservation_1y_max_discount") if deployment == "global" else None
+    batch = prices.get("aoai_batch/global/discount") if async_share else None
+    hourly = ptus * HOURS_PER_MONTH * rate if rate is not None else None
+    reserved = hourly * (1 - discount) if hourly is not None and discount is not None else None
+    cheapest_ptu = reserved if reserved is not None else hourly
+    if cheapest_ptu is None:
+        verdict = "cannot compare: no PTU price"
+    elif paygo < cheapest_ptu:
+        verdict = "pay-as-you-go is cheaper"
+    else:
+        verdict = "PTU may be cheaper: check that peak utilisation stays high with capacity_check"
+    data = {
+        "currency": _currency(con),
+        "basis": basis,
+        "model": model,
+        "deployment": deployment,
+        "paygo_monthly": round(paygo, 2),
+        "ptus": ptus,
+        "ptu_note": ptu_note,
+        "ptu_hourly_monthly": round(hourly, 2) if hourly is not None else None,
+        "ptu_reserved_1y_monthly": round(reserved, 2) if reserved is not None else None,
+        "ptu_to_paygo_ratio": round(cheapest_ptu / paygo, 1) if cheapest_ptu and paygo else None,
+        "batch_saving_monthly": round(paygo * async_share * batch, 2) if batch is not None else None,
+        "verdict": verdict,
+        "assumptions": f"{HOURS_PER_MONTH} hours a month; PTUs billed every hour whether used or not; reserved = "
+        "hourly x (1 - maximum advertised one-year discount); ratio = cheaper PTU option / pay-as-you-go, which "
+        "is also how many times today's volume pay-as-you-go would need to reach to cost the same",
+    }
+    return prices.finish(_envelope(con, start, end, data))
+
+
+def rag_cost(
+    input_tokens_month: float,
+    output_tokens_month: float,
+    model: str,
+    cached_share: float = 0.0,
+    semantic_cache_hit_rate: float = 0.0,
+    embedding_tokens_month: float = 0.0,
+    search_sku: str = "serverless",
+    search_cu_hours_month: float | None = None,
+    search_storage_gb: float = 0.0,
+    search_units: int = 1,
+    redis_nodes: int = 0,
+    log_gb_month: float = 0.0,
+    log_plan: str = "analytics",
+    conversations_month: int | None = None,
+    today: str | None = None,
+    overrides: dict | None = None,
+    db: Path | None = None,
+) -> dict:
+    """Full monthly cost of a RAG application: model tokens, embeddings, search, semantic-cache hosting and
+    logs, with cost per conversation and whether the semantic cache pays for itself."""
+    if search_sku not in SEARCH_SKUS or log_plan not in LOG_PLANS:
+        return _error(f"search_sku must be one of {sorted(SEARCH_SKUS)}, log_plan one of {sorted(LOG_PLANS)}")
+    if not 0 <= cached_share <= 0.95 or not 0 <= semantic_cache_hit_rate < 1:
+        return _error("cached_share must be 0-0.95 and semantic_cache_hit_rate 0 to below 1")
+    nums = [input_tokens_month, output_tokens_month, embedding_tokens_month, search_storage_gb, log_gb_month]
+    if any(n < 0 for n in nums) or redis_nodes < 0 or search_units < 1:
+        return _error("volumes must be non-negative and search_units at least 1")
+    if err := _bad_overrides(overrides):
+        return _error(err)
+    con = _con(db)
+    catalog = _catalog(con)
+    if model not in catalog:
+        return _error(f"model {model} is not in the model catalog")
+    prices = _Prices(con, date.fromisoformat(today) if today else date.today(), overrides)
+    m, hit = catalog[model], semantic_cache_hit_rate
+    without_cache = _token_month(m, input_tokens_month, output_tokens_month, cached_share)
+    model_cost = _token_month(m, input_tokens_month * (1 - hit), output_tokens_month * (1 - hit), cached_share)
+    lines = [{"component": "model tokens", "monthly_cost": round(model_cost, 2), "detail": f"{model}"}]
+    missing_inputs = []
+
+    if embedding_tokens_month:
+        p = prices.get("embeddings/text-embedding-3-small/tokens")
+        lines.append(
+            {
+                "component": "embeddings",
+                "monthly_cost": round(embedding_tokens_month / 1e6 * p, 2) if p is not None else None,
+                "detail": f"{embedding_tokens_month:,.0f} tokens",
+            }
+        )
+    if search_sku == "serverless":
+        cu, gb = prices.get("ai_search/serverless/compute"), prices.get("ai_search/serverless/storage")
+        if search_cu_hours_month is None:
+            missing_inputs.append("search_cu_hours_month (measure with the x-ms-azs-compute-units-consumed header)")
+        known = cu is not None and gb is not None and search_cu_hours_month is not None
+        lines.append(
+            {
+                "component": "AI Search (serverless)",
+                "monthly_cost": round(search_cu_hours_month * cu + search_storage_gb * gb, 2) if known else None,
+                "detail": f"{search_cu_hours_month} CU-hours, {search_storage_gb} GB",
+            }
+        )
+    elif search_sku in {"basic", "s1"}:
+        su = prices.get(f"ai_search/{search_sku}/search_unit")
+        lines.append(
+            {
+                "component": f"AI Search ({search_sku})",
+                "monthly_cost": round(su * search_units, 2) if su is not None else None,
+                "detail": f"{search_units} search unit(s), billed whether used or not",
+            }
+        )
+    redis_cost = None
+    if redis_nodes:
+        node = prices.get("redis/managed/node")
+        redis_cost = redis_nodes * HOURS_PER_MONTH * node if node is not None else None
+        lines.append(
+            {
+                "component": "semantic cache (Redis)",
+                "monthly_cost": round(redis_cost, 2) if redis_cost is not None else None,
+                "detail": f"{redis_nodes} node(s)",
+            }
+        )
+    if log_gb_month:
+        p = prices.get(f"log_analytics/{log_plan}/ingestion")
+        lines.append(
+            {
+                "component": f"Log Analytics ({log_plan})",
+                "monthly_cost": round(log_gb_month * p, 2) if p is not None else None,
+                "detail": f"{log_gb_month} GB",
+            }
+        )
+
+    known = [x for x in lines if x["monthly_cost"] is not None]
+    total = sum(x["monthly_cost"] for x in known)
+    complete = len(known) == len(lines) and not missing_inputs
+    saving = without_cache - model_cost
+    cache = None
+    if hit:
+        cache = {
+            "model_saving_monthly": round(saving, 2),
+            "hosting_monthly": round(redis_cost, 2) if redis_cost is not None else None,
+            "pays_for_itself": (saving >= redis_cost) if redis_cost is not None else None,
+            "note": "hosting not included: set redis_nodes" if not redis_nodes else None,
+        }
+    data = {
+        "currency": _currency(con),
+        "lines": lines,
+        "total_monthly": round(total, 2),
+        "total_complete": complete,
+        "largest_component": max(known, key=lambda x: x["monthly_cost"])["component"] if known else None,
+        "cost_per_conversation": round(total / conversations_month, 4) if conversations_month else None,
+        "semantic_cache": cache,
+        "missing_inputs": missing_inputs,
+        "assumptions": f"{HOURS_PER_MONTH} hours a month; semantic cache hits skip the model call entirely; "
+        "prompt-cache writes not modelled; total covers only the lines with a known cost",
+    }
+    return prices.finish(_envelope(con, None, None, data))
+
+
 TOOLS = [
     get_spend,
     get_usage,
@@ -771,4 +1051,6 @@ TOOLS = [
     what_if,
     budget_status,
     budget_plan,
+    ptu_vs_paygo,
+    rag_cost,
 ]

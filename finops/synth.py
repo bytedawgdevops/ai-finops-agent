@@ -120,6 +120,36 @@ BUDGETS = [
 ]
 
 
+# Non-model service prices (guide step 16). Every row says where its price came from and whether it was
+# checked against Microsoft's own price list. None of these were: Microsoft's pricing pages load prices
+# dynamically, so these are third-party or reported figures. A blank price means "not known": the tools
+# report it as missing and never fill it in. Replace with your Azure pricing calculator or Retail Prices
+# API figures for your region, and set verified to True only for those.
+TRACKER = "third-party pricing tracker, Dec 2026"
+REPORTED = "reported in review feedback, Dec 2026; not found on a Microsoft page"
+SERVICE_PRICE_COLUMNS = ["service", "sku", "meter", "unit", "price", "source", "verified", "price_as_of"]
+SERVICE_PRICES = [
+    ("aoai_ptu", "global", "hourly", "PTU-hour", 1.00, TRACKER, False, PRICE_AS_OF),
+    ("aoai_ptu", "data_zone", "hourly", "PTU-hour", 1.10, TRACKER, False, PRICE_AS_OF),
+    ("aoai_ptu", "regional", "hourly", "PTU-hour", 2.00, TRACKER, False, PRICE_AS_OF),
+    ("aoai_ptu", "global", "reservation_1y_max_discount", "fraction", 0.70,
+     "Microsoft blog, Aug 2024: 'save up to 70%' on a one-year reservation; upper bound", False, PRICE_AS_OF),
+    ("aoai_batch", "global", "discount", "fraction", 0.50, "Batch is about 50% of Global Standard", False, PRICE_AS_OF),
+    ("ai_search", "serverless", "compute", "CU-hour", 0.2712, REPORTED, False, PRICE_AS_OF),
+    ("ai_search", "serverless", "storage", "GB-month", 0.246, REPORTED, False, PRICE_AS_OF),
+    ("ai_search", "basic", "search_unit", "SU-month", 73.73, REPORTED, False, PRICE_AS_OF),
+    ("ai_search", "s1", "search_unit", "SU-month", 245.28, REPORTED, False, PRICE_AS_OF),
+    ("redis", "managed", "node", "node-hour", None, "fill from the Azure pricing calculator", False,
+     PRICE_AS_OF),
+    ("log_analytics", "analytics", "ingestion", "GB", None, "fill from the Azure pricing calculator", False,
+     PRICE_AS_OF),
+    ("log_analytics", "basic", "ingestion", "GB", None, "fill from the Azure pricing calculator", False,
+     PRICE_AS_OF),
+    ("embeddings", "text-embedding-3-small", "tokens", "1M tokens", None, "fill from Azure OpenAI pricing", False,
+     PRICE_AS_OF),
+]  # fmt: skip
+
+
 def hourly_factor(ts: datetime) -> float:
     """Business-hours shape with quiet weekends."""
     base = 1.0 if 8 <= ts.hour < 18 else 0.25
@@ -215,6 +245,7 @@ def main() -> None:
     pd.DataFrame(BUDGETS, columns=["scope_type", "scope", "month", "amount", "alert_pcts"]).to_csv(
         DATA / "budgets.csv", index=False
     )
+    pd.DataFrame(SERVICE_PRICES, columns=SERVICE_PRICE_COLUMNS).to_csv(DATA / "service_prices.csv", index=False)
     print(f"wrote {len(requests)} request rows and {len(billing)} billing rows to {DATA}")
 
 

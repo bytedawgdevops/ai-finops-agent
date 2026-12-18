@@ -54,3 +54,13 @@ model-recommendation agreement, then writes `report.md` and `results.json` under
 Before any model call it recomputes every expected figure from the store and stops if they don't
 match, so a score always refers to the data it was written for. For real data, copy the case file,
 keep the questions your people ask, and set each expected value by hand from a reviewed source.
+
+## Architecture costs (guide step 16)
+
+`ptu_vs_paygo` compares a provisioned (PTU) deployment with pay-as-you-go for an existing app or given
+token volumes, including the one-year reservation and Batch savings. `rag_cost` adds up a RAG app's full
+monthly cost (model tokens, embeddings, AI Search, Redis semantic cache, Log Analytics), cost per
+conversation, and whether the semantic cache pays for itself. Prices come from `service_prices.csv`,
+where every row records its source and a `verified` flag. The synthetic file has no verified rows and
+leaves unknown prices blank: tools name unverified prices and leave missing ones out of totals.
+Replace it with figures from the Azure pricing calculator or Retail Prices API for your region.

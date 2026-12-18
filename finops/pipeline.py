@@ -32,6 +32,12 @@ ADVICE_TABLES = [
         "application VARCHAR, model VARCHAR, eval_set VARCHAR, cases BIGINT, pass_rate DOUBLE, eval_date DATE",
     ),
     (
+        "dim_service_prices",
+        "service_prices.csv",
+        "service VARCHAR, sku VARCHAR, meter VARCHAR, unit VARCHAR, price DOUBLE, source VARCHAR, "
+        "verified BOOLEAN, price_as_of DATE",
+    ),
+    (
         "dim_budget",
         "budgets.csv",
         "scope_type VARCHAR, scope VARCHAR, month VARCHAR, amount DOUBLE, alert_pcts VARCHAR",

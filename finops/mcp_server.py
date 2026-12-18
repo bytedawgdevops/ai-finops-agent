@@ -109,5 +109,74 @@ def budget_plan(
     return tools.budget_plan(scope_type, scope, month, growth_pct, planned_saving_monthly, apply_recommendations)
 
 
+@server.tool(annotations=RO)
+def ptu_vs_paygo(
+    application: str | None = None,
+    input_tokens_month: float | None = None,
+    output_tokens_month: float | None = None,
+    model: str | None = None,
+    cached_share: float = 0.0,
+    deployment: str = "global",
+    ptus: int | None = None,
+    async_share: float = 0.0,
+    overrides: dict | None = None,
+) -> dict:
+    """Provisioned throughput (PTU) vs pay-as-you-go monthly cost, for an existing application or for given
+    monthly input/output tokens and model. deployment: global, data_zone or regional. ptus defaults to the
+    smallest deployment. async_share = share of traffic that could use Batch. overrides = prices you were
+    given, keyed 'service/sku/meter'. Reports which prices are unverified or missing."""
+    return tools.ptu_vs_paygo(
+        application,
+        input_tokens_month,
+        output_tokens_month,
+        model,
+        cached_share,
+        deployment,
+        ptus,
+        async_share,
+        overrides=overrides,
+    )
+
+
+@server.tool(annotations=RO)
+def rag_cost(
+    input_tokens_month: float,
+    output_tokens_month: float,
+    model: str,
+    cached_share: float = 0.0,
+    semantic_cache_hit_rate: float = 0.0,
+    embedding_tokens_month: float = 0.0,
+    search_sku: str = "serverless",
+    search_cu_hours_month: float | None = None,
+    search_storage_gb: float = 0.0,
+    search_units: int = 1,
+    redis_nodes: int = 0,
+    log_gb_month: float = 0.0,
+    log_plan: str = "analytics",
+    conversations_month: int | None = None,
+    overrides: dict | None = None,
+) -> dict:
+    """Full monthly cost of a RAG application: model tokens, embeddings, AI Search (none, serverless, basic,
+    s1), Redis semantic-cache nodes and Log Analytics (analytics or basic), with cost per conversation and
+    whether the semantic cache pays for itself. Missing prices are listed and left out, never filled in."""
+    return tools.rag_cost(
+        input_tokens_month,
+        output_tokens_month,
+        model,
+        cached_share,
+        semantic_cache_hit_rate,
+        embedding_tokens_month,
+        search_sku,
+        search_cu_hours_month,
+        search_storage_gb,
+        search_units,
+        redis_nodes,
+        log_gb_month,
+        log_plan,
+        conversations_month,
+        overrides=overrides,
+    )
+
+
 if __name__ == "__main__":
     server.run("stdio")
