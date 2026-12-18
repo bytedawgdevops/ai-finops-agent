@@ -16,24 +16,30 @@ START, DAYS = date(2026, 10, 1), 61  # 1 Oct - 30 Nov 2026
 ANOMALY_DAY, ANOMALY_APP = date(2026, 11, 20), "intake-classifier"
 SEED = 42
 
-# Illustrative prices in AUD per 1M tokens (not real prices).
+CURRENCY = "USD"
+# Azure OpenAI Global Standard list prices, USD per 1M tokens, short-context band, as published by
+# third-party trackers citing Azure's price sheet (checked 18 Dec 2026). Not your negotiated rates:
+# replace this file with your Cost Management price-sheet export for real data (guide step 9).
+# Cache-write rates for GPT-6.1/6.2 aren't published yet; 1.25x input is the published GPT-6 ratio.
 RATE_CARD = [
-    # model, deployment_type, in, cached, cache_write, out
-    ("large-model", "standard", 3.00, 0.75, 0.00, 12.00),
-    ("small-model", "standard", 0.60, 0.15, 0.00, 2.40),
-    ("small-model", "provisioned", 0.00, 0.00, 0.00, 0.00),  # billed hourly instead
+    # model, deployment_type, tier, in, cached, cache_write, out
+    ("gpt-6.2-sol", "standard", "large", 2.00, 0.10, 2.50, 10.00),
+    ("gpt-6.1-terra", "standard", "medium", 1.00, 0.05, 1.25, 5.00),
+    ("gpt-6-luna", "standard", "small", 0.10, 0.01, 0.125, 0.50),
+    ("gpt-6-luna", "provisioned", "small", 0.00, 0.00, 0.00, 0.00),  # billed hourly instead
 ]
-PTU_HOURLY_COST = 9.00  # illustrative AUD per hour for the provisioned deployment
+PTU_HOURLY_COST = 9.00  # illustrative USD per hour for the provisioned deployment (not a published rate)
 PTU_CAPACITY_TOKENS_PER_HOUR = 4_000_000
 
 # app, team, model, deployment_type, resource, req/hour, input tok, output tok, cached share, prompt repeat
 APPS = [
-    ("triage-assistant", "clinical-ops", "large-model", "standard", "aoai-prod/triage", 120, 6000, 400, 0.0, True),
-    ("doc-summariser", "records", "small-model", "standard", "aoai-prod/summarise", 300, 3500, 600, 0.45, False),
-    ("intake-classifier", "intake", "large-model", "standard", "aoai-prod/classify", 900, 450, 8, 0.10, False),
-    ("search-assist", "digital", "small-model", "provisioned", "aoai-prod/search-ptu", 150, 2500, 300, 0.30, False),
+    ("triage-assistant", "clinical-ops", "gpt-6.2-sol", "standard", "aoai-prod/triage", 120, 6000, 400, 0.0, True),
+    ("doc-summariser", "records", "gpt-6.1-terra", "standard", "aoai-prod/summarise", 300, 3500, 600, 0.45, False),
+    ("intake-classifier", "intake", "gpt-6.2-sol", "standard", "aoai-prod/classify", 900, 450, 8, 0.10, False),
+    ("search-assist", "digital", "gpt-6-luna", "provisioned", "aoai-prod/search-ptu", 150, 2500, 300, 0.30, False),
 ]
-UNTAGGED = ("aoai-dev/sandbox", 14.0)  # resource with no tags, AUD per day
+UNTAGGED = ("aoai-dev/sandbox", 9.0)  # resource with no tags, USD per day
+CACHE_WRITE_SHARE = 0.03  # share of input written to the prompt cache, for apps that use caching
 
 
 def hourly_factor(ts: datetime) -> float:
@@ -46,7 +52,7 @@ def main() -> None:
     # Seeded pseudo-random numbers for synthetic test data; not used for security.
     rng = random.Random(SEED)  # noqa: S311  # nosec B311
     DATA.mkdir(exist_ok=True)
-    rate = {(m, d): (pi, pc, pw, po) for m, d, pi, pc, pw, po in RATE_CARD}
+    rate = {(m, d): (pi, pc, pw, po) for m, d, _tier, pi, pc, pw, po in RATE_CARD}
 
     requests, billing = [], []
     for day_i in range(DAYS):
@@ -63,6 +69,7 @@ def main() -> None:
                 t_in = int(n * tin * rng.uniform(0.9, 1.1))
                 t_out = int(n * tout * rng.uniform(0.9, 1.1))
                 t_cached = int(t_in * cached)
+                t_write = int(t_in * CACHE_WRITE_SHARE) if cached else 0
                 requests.append(
                     {
                         "ts": ts.isoformat(),
@@ -75,14 +82,14 @@ def main() -> None:
                         "input_tokens": t_in,
                         "output_tokens": t_out,
                         "cached_input_tokens": t_cached,
-                        "cache_write_tokens": 0,
+                        "cache_write_tokens": t_write,
                         "prompt_hash_repeat_share": 0.95 if repeat else round(rng.uniform(0.0, 0.2), 2),
                         "fallback_to_shared": 0,
                         "latency_ms": int(rng.uniform(400, 2500)),
                     }
                 )
                 pi, pc, pw, po = rate[(model, dtype)]
-                cost = ((t_in - t_cached) * pi + t_cached * pc + t_out * po) / 1e6
+                cost = ((t_in - t_cached - t_write) * pi + t_cached * pc + t_write * pw + t_out * po) / 1e6
                 daily_cost[(res, app, team, dtype)] = daily_cost.get((res, app, team, dtype), 0.0) + cost
 
         for (res, app, team, dtype), cost in daily_cost.items():
@@ -98,6 +105,7 @@ def main() -> None:
         columns=[
             "model",
             "deployment_type",
+            "tier",
             "price_input_per_1m",
             "price_cached_per_1m",
             "price_cache_write_per_1m",
@@ -125,7 +133,7 @@ def focus_row(day: date, resource: str, cost: float, tags: dict) -> dict:
         "ResourceId": resource,
         "BilledCost": round(cost, 4),
         "EffectiveCost": round(cost, 4),
-        "BillingCurrency": "AUD",
+        "BillingCurrency": CURRENCY,
         "ChargeCategory": "Usage",
         "Tags": json.dumps(tags),
     }

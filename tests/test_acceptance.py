@@ -68,6 +68,11 @@ def test_07_oversized_model():
     recs = t.scan_optimizations(*NOV)["data"]["recommendations"]
     m = [r for r in recs if r["lever"] == "model right-sizing"]
     assert m and m[0]["application"] == "intake-classifier" and "evaluation" in m[0]["quality_risk"]
+    assert "gpt-6-luna" in m[0]["evidence"]  # cheapest small-tier model from the rate card
+
+
+def test_currency_comes_from_billing_data():
+    assert t.get_spend(*NOV)["data"]["currency"] == "USD"  # FOCUS BillingCurrency, never assumed
 
 
 # 8 Provisioned capacity well under target -> downsize

@@ -10,7 +10,8 @@ def test_report_builds_with_tool_figures(tmp_path):
     out = dashboard.build(date(2026, 11, 30), tmp_path / "r.html")
     page = out.read_text()
     total = t.get_spend("2026-11-30", "2026-11-30")["data"]["total"]
-    assert f"AUD {total:,.2f}" in page  # headline tile matches the tool exactly
+    currency = t.get_spend("2026-11-30", "2026-11-30")["data"]["currency"]
+    assert f"{currency} {total:,.2f}" in page  # headline tile matches the tool exactly
     assert "Daily spend by team" in page and "<svg" in page
     assert "aoai-prod/search-ptu" in page  # capacity panel
     assert "Unallocated" in page
