@@ -7,7 +7,8 @@ Follow the "AI FinOps Agent build guide" doc. Quick start:
     python -m finops.synth        # step 2: synthetic data
     python -m finops.pipeline     # step 3: curated store + reconciliation
     pytest -q                     # steps 4 and 7: offline acceptance + security tests
-    export ANTHROPIC_API_KEY=...  # step 6
+    # step 6/17: model provider - Claude in Microsoft Foundry (see below), then check it:
+    python -m finops.provider
     python -m finops.agent "What did each team spend on AI in November 2026?"
     python -m finops.digest draft 2026-11-24 2026-11-30   # step 8
     scripts/ci-local.sh           # step 11: same checks as the GitHub pipeline
@@ -44,11 +45,11 @@ recommended when it has passed that app's eval; cheaper untested models are list
 
 ## Accuracy evaluation (guide step 15)
 
-`evals/cases.json` holds 28 questions with known answers on the synthetic store. `finops/evals.py` asks
+`evals/cases.json` holds 31 questions with known answers on the synthetic store. `finops/evals.py` asks
 the real agent each one and scores answer correctness, traceability, tool choice, refusal quality and
 model-recommendation agreement, then writes `report.md` and `results.json` under `$FINOPS_DATA/evals/`.
 
-    export ANTHROPIC_API_KEY=...
+    python -m finops.provider     # provider set up (see below)
     python -m finops.evals --build-synthetic --min-score 0.9
 
 Before any model call it recomputes every expected figure from the store and stops if they don't
@@ -64,3 +65,24 @@ conversation, and whether the semantic cache pays for itself. Prices come from `
 where every row records its source and a `verified` flag. The synthetic file has no verified rows and
 leaves unknown prices blank: tools name unverified prices and leave missing ones out of totals.
 Replace it with figures from the Azure pricing calculator or Retail Prices API for your region.
+
+## Model provider: Claude in Microsoft Foundry (guide step 17)
+
+The agent runs Claude through Microsoft Foundry, configured by environment variables only:
+
+    az login                                       # Microsoft Entra ID: no key to store
+    export CLAUDE_CODE_USE_FOUNDRY=1
+    export ANTHROPIC_FOUNDRY_RESOURCE=<resource>   # the resource name alone, not a URL
+    export FINOPS_MODEL=<claude deployment name>   # pin the deployment
+    python -m finops.provider                      # checks the setup without calling the model
+
+Your identity needs the Foundry User (formerly Azure AI User) or Cognitive Services User role on the
+Foundry resource. In Azure, the Container Apps jobs use their managed identity the same way (set
+`AZURE_CLIENT_ID` for a user-assigned identity). For a custom domain or private endpoint, set
+`ANTHROPIC_FOUNDRY_BASE_URL` instead of `ANTHROPIC_FOUNDRY_RESOURCE`. `ANTHROPIC_FOUNDRY_API_KEY` works
+for quick tests; the Anthropic API (`ANTHROPIC_API_KEY`) still works as a fallback. Without a provider
+the agent stops before any model call (ending `blocked`) and names what is missing.
+
+The staging deploy job runs the live tests through Foundry when the repository variables
+`FOUNDRY_RESOURCE` and `FOUNDRY_MODEL` are set, using its Azure OIDC sign-in. Set `EVAL_MIN_SCORE`
+(for example 0.9) to also gate releases on the accuracy evaluation.

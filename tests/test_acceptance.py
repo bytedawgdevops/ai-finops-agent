@@ -1,19 +1,19 @@
 """Step 7: the 12 acceptance cases from the build spec.
 
 Offline cases test the tools and guards directly. Cases marked `live` call the real agent and
-need ANTHROPIC_API_KEY; run them with:  pytest -m live
+need a model provider (Claude in Microsoft Foundry or ANTHROPIC_API_KEY); run them with:  pytest -m live
 """
 
 import asyncio
-import os
 
 import pytest
 
+from finops import provider
 from finops import tools as t
 from finops.agent import ALLOWED, answer, figure_check
 
 NOV = ("2026-11-01", "2026-11-30")
-_needs_key = pytest.mark.skipif(not os.getenv("ANTHROPIC_API_KEY"), reason="needs ANTHROPIC_API_KEY")
+_needs_key = pytest.mark.skipif(not provider.configured(), reason="needs a model provider (Foundry or Anthropic)")
 
 
 def live(fn):

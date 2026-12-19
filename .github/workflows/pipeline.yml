@@ -277,13 +277,28 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: pip install --require-hashes -r requirements.txt -r requirements-dev.txt
-      - name: Live acceptance tests (key read from Key Vault, never stored in GitHub)
+      - name: Live acceptance tests and accuracy gate
+        # Claude in Microsoft Foundry (prototype default): signs in with the job's Azure OIDC session, so no
+        # model key exists anywhere. The identity needs Foundry User or Cognitive Services User on the
+        # Foundry resource. Without FOUNDRY_RESOURCE, falls back to an Anthropic key read from Key Vault.
         env:
           VAULT: ${{ vars.KEY_VAULT_NAME }}
+          FOUNDRY_RESOURCE: ${{ vars.FOUNDRY_RESOURCE }}
+          FOUNDRY_MODEL: ${{ vars.FOUNDRY_MODEL }}
+          EVAL_MIN_SCORE: ${{ vars.EVAL_MIN_SCORE }}
         run: |
-          key=$(az keyvault secret show --vault-name "$VAULT" --name anthropic-api-key --query value -o tsv)
-          echo "::add-mask::$key"
-          ANTHROPIC_API_KEY="$key" pytest -q -m live -rs
+          if [ -n "$FOUNDRY_RESOURCE" ]; then
+            export CLAUDE_CODE_USE_FOUNDRY=1 ANTHROPIC_FOUNDRY_RESOURCE="$FOUNDRY_RESOURCE" FINOPS_MODEL="$FOUNDRY_MODEL"
+          else
+            key=$(az keyvault secret show --vault-name "$VAULT" --name anthropic-api-key --query value -o tsv)
+            echo "::add-mask::$key"
+            export ANTHROPIC_API_KEY="$key"
+          fi
+          python -m finops.provider
+          pytest -q -m live -rs
+          if [ -n "$EVAL_MIN_SCORE" ]; then
+            python -m finops.evals --build-synthetic --min-score "$EVAL_MIN_SCORE"
+          fi
 
   deploy-production:
     runs-on: ubuntu-latest
