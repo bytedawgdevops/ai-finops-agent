@@ -1,6 +1,6 @@
 """Step 6: the agent. Claude Agent SDK + the MCP tool server, with code-enforced budgets and a figure check.
 
-Needs ANTHROPIC_API_KEY in the environment (or another auth method the SDK supports).
+Needs a model provider: Claude in Microsoft Foundry (see finops/provider.py) or ANTHROPIC_API_KEY.
 Run:  python -m finops.agent "What did each team spend on AI in November 2026?"
 """
 
@@ -24,6 +24,8 @@ from claude_agent_sdk import (
     UserMessage,
     query,
 )
+
+from finops import provider
 
 TOOL_NAMES = [
     "get_spend",
@@ -129,6 +131,7 @@ class Run:
     ending: str = "running"
     untraceable: list[float] = field(default_factory=list)
     cost_usd: float | None = None
+    provider: dict = field(default_factory=dict)
 
 
 def _options(run: Run) -> ClaudeAgentOptions:
@@ -163,6 +166,7 @@ def _options(run: Run) -> ClaudeAgentOptions:
         allowed_tools=ALLOWED,  # pre-approve only the read-only finops tools
         permission_mode="dontAsk",  # anything not pre-approved is denied, never prompted
         setting_sources=[],  # do not load user/project settings that could widen permissions
+        model=provider.detect().model,  # the pinned Foundry deployment name, or the SDK default
         max_turns=BUDGETS[run.mode]["turns"],
         max_budget_usd=BUDGETS[run.mode]["usd"],
         hooks={"PreToolUse": [HookMatcher(matcher="mcp__finops__.*", hooks=[budget_guard])]},
@@ -192,6 +196,13 @@ async def _ask(prompt: str, run: Run) -> None:
 
 async def answer(question: str, mode: str = "qa") -> Run:
     run = Run(run_id=str(uuid.uuid4()), mode=mode)
+    prov = provider.detect()
+    run.provider = prov.describe()
+    if not prov.ready:
+        # Stop before any model call, with the setup problems named (no secrets are logged).
+        run.ending = "blocked"
+        run.answer = "Model provider not set up: " + "; ".join(prov.problems)
+        return run
     await _ask(question, run)
     run.untraceable = figure_check(run.answer, run.tool_texts)
     if run.untraceable and run.ending == "running":
