@@ -1,6 +1,6 @@
-# AI FinOps Agent (read-only v1)
+# FinOps Agent (read-only v1)
 
-Follow the "AI FinOps Agent build guide" doc. Quick start:
+Follow the "FinOps build guide" doc. Quick start:
 
     python -m venv .venv && source .venv/bin/activate
     pip install --require-hashes -r requirements.txt -r requirements-dev.txt
