@@ -1,6 +1,7 @@
 """Step 15: accuracy evaluation. Runs the agent on a set of questions with known answers and scores it.
 
-Needs ANTHROPIC_API_KEY (it calls the real agent). Scoring itself is offline and unit-tested.
+Needs a model provider (Claude in Microsoft Foundry or ANTHROPIC_API_KEY; see finops/provider.py).
+Scoring itself is offline and unit-tested.
 
 Run on the synthetic store:
     python -m finops.evals --build-synthetic
@@ -12,13 +13,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from finops import provider
 from finops import tools as t
 from finops.agent import numbers
 
@@ -247,8 +248,9 @@ def main(argv: list[str] | None = None, ask=None) -> int:
         print("Expected answers don't match the data in the store, so scores would be meaningless:", file=sys.stderr)
         print("\n".join(f"  {x}" for x in problems), file=sys.stderr)
         return 2
-    if ask is None and not os.getenv("ANTHROPIC_API_KEY"):
-        print("ANTHROPIC_API_KEY is not set: the evaluation calls the real agent.", file=sys.stderr)
+    if ask is None and not (prov := provider.detect()).ready:
+        print("Model provider not set up, and the evaluation calls the real agent:", file=sys.stderr)
+        print("\n".join(f"  {x}" for x in prov.problems), file=sys.stderr)
         return 2
 
     cases = select(doc, a.ids, a.category, a.limit)
