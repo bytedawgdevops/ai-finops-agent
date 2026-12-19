@@ -68,7 +68,7 @@ def fetch(client, start: date, end: date, database: str = "Hub") -> list[dict]:
     props.set_parameter("start_date", f"datetime({start.isoformat()})")
     props.set_parameter("end_date", f"datetime({end.isoformat()})")
     props.set_parameter("ai_category", AI_CATEGORY)
-    props.application = "ai-finops-agent"
+    props.application = "finops"
     result = client.execute(database, QUERY, props)
     return [row.to_dict() for row in result.primary_results[0].rows]
 
